@@ -1,0 +1,257 @@
+package chat.tabletop;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.Optional;
+import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseCookie;
+import org.springframework.mail.MailException;
+import org.springframework.mail.SimpleMailMessage;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+@Service
+class Accounts implements ApplicationRunner {
+    static final String COOKIE = "trpg_session";
+    static final String USER_FIELDS = "id, email, name, avatar_url, platform_admin";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Duration SESSION_LIFETIME = Duration.ofDays(14);
+    private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
+    private final String dummyHash = passwords.encode("nonexistent account");
+    private final Database db;
+    private final ApplicationEventPublisher events;
+    private final ObjectProvider<JavaMailSender> mail;
+    private final String adminEmail;
+    private final String adminPassword;
+    private final String publicUrl;
+    private final String from;
+    private final boolean secureCookie;
+
+    Accounts(Database db, ObjectProvider<JavaMailSender> mail, ApplicationEventPublisher events,
+             @Value("${chat.admin-email}") String adminEmail, @Value("${chat.admin-password}") String adminPassword,
+             @Value("${chat.public-url}") String publicUrl, @Value("${chat.mail-from}") String from,
+             @Value("${chat.cookie-secure}") boolean secureCookie) {
+        this.db = db;
+        this.events = events;
+        this.mail = mail;
+        this.adminEmail = adminEmail;
+        this.adminPassword = adminPassword;
+        this.publicUrl = publicUrl;
+        this.from = from;
+        this.secureCookie = secureCookie;
+    }
+
+    @Override
+    public void run(ApplicationArguments args) {
+        if (adminEmail.isBlank() && adminPassword.isBlank()) return;
+        if (adminEmail.isBlank() || adminPassword.isBlank()) throw new IllegalStateException("Set both ADMIN_EMAIL and ADMIN_PASSWORD");
+        String email = Input.email(adminEmail);
+        db.update("""
+                INSERT INTO users(email,password_hash,name,platform_admin) VALUES (?,?,?,true)
+                ON CONFLICT (email) DO NOTHING
+                """, email, passwords.encode(Input.password(adminPassword)), "平台管理员");
+        if (!Boolean.TRUE.equals(db.one("SELECT platform_admin FROM users WHERE email=?", email).get("platformAdmin"))) {
+            throw new IllegalStateException("ADMIN_EMAIL already belongs to a regular account");
+        }
+    }
+
+    static String randomToken() {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    static String hash(String token) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    static String sessionToken(HttpServletRequest request) {
+        if (request.getCookies() != null) {
+            for (Cookie cookie : request.getCookies()) {
+                if (COOKIE.equals(cookie.getName())) return cookie.getValue();
+            }
+        }
+        return null;
+    }
+
+    record Identity(long id, boolean platformAdmin) {}
+
+    Optional<Identity> authenticate(String token) {
+        if (token == null || token.length() != 43) return Optional.empty();
+        return db.find("""
+                SELECT u.id,u.platform_admin FROM sessions s JOIN users u ON u.id=s.user_id
+                WHERE s.token_hash=? AND s.expires_at>now() AND NOT u.banned
+                """, hash(token)).map(user -> new Identity((long) user.get("id"), (boolean) user.get("platformAdmin")));
+    }
+
+    @Transactional
+    Map<String, Object> register(String email, String password, String name, HttpServletResponse response) {
+        var user = db.one("INSERT INTO users(email,password_hash,name) VALUES (?,?,?) RETURNING " + USER_FIELDS,
+                Input.email(email), passwords.encode(Input.password(password)), Input.required(name, 40, "昵称"));
+        openSession((long) user.get("id"), response);
+        return user;
+    }
+
+    @Transactional
+    Map<String, Object> login(String email, String password, HttpServletResponse response) {
+        String normalized = Input.email(email);
+        String validated = Input.password(password);
+        var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE email=? FOR SHARE", normalized);
+        String storedHash = row.map(user -> (String) user.get("passwordHash")).orElse(dummyHash);
+        boolean matches = passwords.matches(validated, storedHash);
+        if (!matches || row.isEmpty() || Boolean.TRUE.equals(row.get().get("banned"))) {
+            throw new ApiException(401, "邮箱或密码不正确，或账号已停用");
+        }
+        var user = row.get();
+        openSession((long) user.get("id"), response);
+        user.remove("passwordHash");
+        user.remove("banned");
+        return user;
+    }
+
+    private void openSession(long user, HttpServletResponse response) {
+        String token = randomToken();
+        db.update("DELETE FROM sessions WHERE user_id=? AND expires_at<=now()", user);
+        db.update("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,now()+interval '14 days')",
+                hash(token), user);
+        cookie(response, token, SESSION_LIFETIME);
+    }
+
+    void logout(String token, HttpServletResponse response) {
+        if (token != null && db.update("DELETE FROM sessions WHERE token_hash=?", hash(token)) > 0) {
+            events.publishEvent(new Rooms.AccessChanged());
+        }
+        cookie(response, "", Duration.ZERO);
+    }
+
+    private void cookie(HttpServletResponse response, String value, Duration age) {
+        response.addHeader(HttpHeaders.SET_COOKIE, ResponseCookie.from(COOKIE, value).httpOnly(true)
+                .secure(secureCookie).sameSite("Strict").path("/").maxAge(age).build().toString());
+    }
+
+    void sendReset(String email) {
+        JavaMailSender sender = mail.getIfAvailable();
+        if (sender == null) throw new ApiException(503, "密码重置邮件服务尚未配置");
+        db.find("SELECT id FROM users WHERE email=? AND NOT banned", email).ifPresent(user -> {
+            String token = randomToken();
+            db.update("""
+                    INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES (?,?,now()+interval '30 minutes')
+                    ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at
+                    """, hash(token), user.get("id"));
+            var message = new SimpleMailMessage();
+            message.setFrom(from);
+            message.setTo(email);
+            message.setSubject("重置 TRPG Chat 密码");
+            message.setText("请在 30 分钟内打开以下链接重置密码：\n" + publicUrl.replaceAll("/+$", "") + "/?reset=" + token);
+            try {
+                sender.send(message);
+            } catch (MailException error) {
+                LoggerFactory.getLogger(Accounts.class).warn("Password reset email could not be delivered");
+            }
+        });
+    }
+
+    @Transactional
+    void reset(String token, String password) {
+        String validated = Input.password(password);
+        String digest = hash(Input.required(token, 100, "重置链接"));
+        var reset = db.find("SELECT user_id FROM password_resets WHERE token_hash=? AND expires_at>now()", digest)
+                .orElseThrow(() -> ApiException.invalid("重置链接已失效"));
+        long userId = (long) reset.get("userId");
+        db.one("SELECT id FROM users WHERE id=? FOR UPDATE", userId);
+        if (db.update("DELETE FROM password_resets WHERE token_hash=? AND expires_at>now()", digest) == 0) {
+            throw ApiException.invalid("重置链接已失效");
+        }
+        db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), userId);
+        db.update("DELETE FROM sessions WHERE user_id=?", userId);
+        events.publishEvent(new Rooms.AccessChanged());
+    }
+}
+
+@RestController
+@RequestMapping("/api/auth")
+class AuthController {
+    private final Accounts accounts;
+    private final Database db;
+    private final RedisState redis;
+
+    AuthController(Accounts accounts, Database db, RedisState redis) {
+        this.accounts = accounts;
+        this.db = db;
+        this.redis = redis;
+    }
+
+    record Credentials(String email, String password, String name) {}
+    record Profile(String name, String avatarUrl) {}
+    record Email(String email) {}
+    record Reset(String token, String password) {}
+
+    @PostMapping("/register")
+    Map<String, Object> register(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
+        redis.limit("register", request.getRemoteAddr(), 12, 3600);
+        return accounts.register(body.email(), body.password(), body.name(), response);
+    }
+
+    @PostMapping("/login")
+    Map<String, Object> login(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
+        redis.limit("login-ip", request.getRemoteAddr(), 30, 300);
+        redis.limit("login-email", Input.email(body.email()), 12, 300);
+        return accounts.login(body.email(), body.password(), response);
+    }
+
+    @PostMapping("/logout")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void logout(HttpServletRequest request, HttpServletResponse response) {
+        accounts.logout(Accounts.sessionToken(request), response);
+    }
+
+    @GetMapping("/me")
+    Map<String, Object> me(Accounts.Identity identity) {
+        return db.one("SELECT " + Accounts.USER_FIELDS + " FROM users WHERE id=?", identity.id());
+    }
+
+    @PatchMapping("/profile")
+    Map<String, Object> profile(Accounts.Identity identity, @RequestBody Profile body) {
+        return db.one("UPDATE users SET name=?, avatar_url=? WHERE id=? RETURNING " + Accounts.USER_FIELDS,
+                Input.required(body.name(), 40, "昵称"), Input.imageUrl(body.avatarUrl()), identity.id());
+    }
+
+    @PostMapping("/forgot")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void forgot(@RequestBody Email body, HttpServletRequest request) {
+        String email = Input.email(body.email());
+        redis.limit("reset-ip", request.getRemoteAddr(), 15, 3600);
+        redis.limit("reset-email", email, 3, 3600);
+        accounts.sendReset(email);
+    }
+
+    @PostMapping("/reset")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void reset(@RequestBody Reset body, HttpServletRequest request) {
+        redis.limit("reset-submit", request.getRemoteAddr(), 20, 600);
+        accounts.reset(body.token(), body.password());
+    }
+}
