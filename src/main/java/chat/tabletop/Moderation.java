@@ -12,16 +12,18 @@ import org.springframework.web.bind.annotation.*;
 class Moderation {
     private final Database db;
     private final Rooms rooms;
+    private final AuditLog audit;
 
-    Moderation(Database db, Rooms rooms) {
+    Moderation(Database db, Rooms rooms, AuditLog audit) {
         this.db = db;
         this.rooms = rooms;
+        this.audit = audit;
     }
 
     @Transactional
     void user(long actor, long target, boolean banned, String reason) {
         String note = Input.required(reason, 500, "操作原因");
-        var user = db.one("SELECT banned,platform_admin FROM users WHERE id=? FOR UPDATE", target);
+        var user = db.one("SELECT name,banned,platform_admin FROM users WHERE id=? FOR UPDATE", target);
         if (banned && Boolean.TRUE.equals(user.get("platformAdmin"))) throw ApiException.forbidden();
         if (Boolean.valueOf(banned).equals(user.get("banned"))) return;
         db.update("UPDATE users SET banned=? WHERE id=?", banned, target);
@@ -30,17 +32,17 @@ class Moderation {
             db.update("DELETE FROM password_resets WHERE user_id=?", target);
             rooms.changed();
         }
-        audit(actor, banned ? "BAN_USER" : "UNBAN_USER", "USER", target, note);
+        audit.record(actor, banned ? "BAN_USER" : "UNBAN_USER", "USER", target, (String) user.get("name"), note);
     }
 
     @Transactional
     void server(long actor, long target, boolean disabled, String reason) {
         String note = Input.required(reason, 500, "操作原因");
-        var server = db.one("SELECT disabled FROM servers WHERE id=? FOR UPDATE", target);
+        var server = db.one("SELECT name,disabled FROM servers WHERE id=? FOR UPDATE", target);
         if (Boolean.valueOf(disabled).equals(server.get("disabled"))) return;
         db.update("UPDATE servers SET disabled=? WHERE id=?", disabled, target);
         if (disabled) rooms.changed();
-        audit(actor, disabled ? "DISABLE_SERVER" : "ENABLE_SERVER", "SERVER", target, note);
+        audit.record(actor, disabled ? "DISABLE_SERVER" : "ENABLE_SERVER", "SERVER", target, (String) server.get("name"), note);
     }
 
     @Transactional
@@ -51,12 +53,7 @@ class Moderation {
         var report = db.one("SELECT status FROM reports WHERE id=? FOR UPDATE", target);
         if (!"OPEN".equals(report.get("status"))) throw new ApiException(409, "举报已处理，请刷新列表");
         db.update("UPDATE reports SET status=?,resolution=? WHERE id=?", next, note, target);
-        audit(actor, next + "_REPORT", "REPORT", target, note);
-    }
-
-    private void audit(long actor, String action, String type, long target, String reason) {
-        db.update("INSERT INTO audit_log(actor_id,action,target_type,target_id,reason) VALUES (?,?,?,?,?)",
-                actor, action, type, target, reason);
+        audit.record(actor, next + "_REPORT", "REPORT", target, null, note);
     }
 }
 
@@ -140,11 +137,21 @@ class ModerationController {
     }
 
     @GetMapping("/audit")
-    Map<String, Object> audit(@RequestParam(defaultValue = "0") int page) {
+    Map<String, Object> audit(@RequestParam(defaultValue = "") String q,
+                              @RequestParam(defaultValue = "") String action,
+                              @RequestParam(defaultValue = "0") int page) {
+        String query = search(q);
+        String operation = search(action);
         return page(db.rows("""
-                SELECT a.id,u.name AS actor_name,a.action,a.target_type,a.target_id,a.reason,a.created_at
-                FROM audit_log a JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT ? OFFSET ?
-                """, PAGE_SIZE + 1, offset(page)));
+                SELECT a.id,a.actor_id,u.name AS actor_name,a.action,a.target_type,a.target_id,a.target_name,
+                       a.reason,a.created_at
+                FROM audit_log a JOIN users u ON u.id=a.actor_id
+                WHERE (?='' OR a.action=?)
+                  AND (?='' OR position(lower(?) in lower(u.name))>0
+                            OR position(lower(?) in lower(a.target_name))>0
+                            OR position(lower(?) in lower(a.reason))>0)
+                ORDER BY a.id DESC LIMIT ? OFFSET ?
+                """, operation, operation, query, query, query, query, PAGE_SIZE + 1, offset(page)));
     }
 
     @PatchMapping("/users/{id}")
