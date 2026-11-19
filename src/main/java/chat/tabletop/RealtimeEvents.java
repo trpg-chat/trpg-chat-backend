@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Map;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.ChannelTopic;
@@ -12,7 +11,6 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 @Component
-@Profile("!realtime")
 class RealtimeEvents {
     static final ChannelTopic TOPIC = new ChannelTopic("trpg-chat:realtime:v1");
 
@@ -27,6 +25,11 @@ class RealtimeEvents {
     @TransactionalEventListener
     void messageUpdated(Messages.Updated updated) {
         publish(Map.of("type", "message", "message", updated.message()));
+    }
+
+    @TransactionalEventListener
+    void pinsChanged(Messages.PinsChanged updated) {
+        publish(Map.of("type", "pins", "channelId", updated.channelId()));
     }
 
     @TransactionalEventListener(fallbackExecution = true)

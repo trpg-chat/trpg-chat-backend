@@ -18,7 +18,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseCookie;
 import org.springframework.mail.MailException;
@@ -193,7 +192,6 @@ class Accounts implements ApplicationRunner {
 }
 
 @RestController
-@Profile("!realtime")
 @RequestMapping("/api/auth")
 class AuthController {
     private final Accounts accounts;

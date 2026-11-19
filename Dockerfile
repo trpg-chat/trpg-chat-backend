@@ -9,7 +9,7 @@ RUN --mount=type=cache,target=/root/.m2 mvn -B package
 FROM java-base AS runtime
 WORKDIR /app
 RUN groupadd -r chat && useradd -r -g chat chat
-COPY --from=build /build/target/trpg-chat-0.1.0.jar app.jar
+COPY --from=build /build/target/trpg-chat.jar app.jar
 USER chat
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]

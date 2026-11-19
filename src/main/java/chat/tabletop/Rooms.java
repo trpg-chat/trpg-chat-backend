@@ -4,7 +4,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -228,7 +227,6 @@ class Rooms {
 }
 
 @RestController
-@Profile("!realtime")
 @RequestMapping("/api")
 class RoomsController {
     private final Database db;
@@ -272,10 +270,24 @@ class RoomsController {
         var server = rooms.membership(id, actor.id());
         redis.touch(actor.id());
         server.put("categories", db.rows("SELECT id,name,position FROM categories WHERE server_id=? ORDER BY position,id", id));
-        server.put("channels", db.rows("SELECT " + Rooms.CHANNEL + """
-                 FROM channels WHERE server_id=? AND NOT archived AND (NOT private_channel OR ? <> 'MEMBER')
-                 ORDER BY position,id
-                """, id, server.get("role")));
+        server.put("channels", db.rows("""
+                SELECT c.id,c.name,c.category_id,c.position,c.private_channel,reading.last_read_message_id,
+                  unread.id AS first_unread_id
+                FROM channels c
+                JOIN servers s ON s.id=c.server_id
+                JOIN members me ON me.server_id=s.id AND me.user_id=?
+                JOIN users viewer ON viewer.id=me.user_id
+                LEFT JOIN channel_reads reading ON reading.channel_id=c.id AND reading.user_id=me.user_id
+                LEFT JOIN LATERAL (
+                  SELECT message.id FROM messages message
+                  WHERE message.channel_id=c.id AND message.id>COALESCE(reading.last_read_message_id,0)
+                    AND message.author_id<>me.user_id AND NOT message.deleted
+                  ORDER BY message.id LIMIT 1
+                ) unread ON true
+                WHERE c.server_id=? AND NOT s.disabled AND NOT c.archived AND NOT viewer.banned
+                  AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN'))
+                ORDER BY c.position,c.id
+                """, actor.id(), id));
         var members = db.rows("""
                 SELECT u.id,u.name,u.avatar_url,m.role FROM members m JOIN users u ON u.id=m.user_id
                 WHERE m.server_id=? AND NOT u.banned ORDER BY u.name,u.id
