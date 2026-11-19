@@ -1,8 +1,11 @@
 server:
+  shutdown: graceful
   address: ${BIND_ADDRESS:0.0.0.0}
   port: ${PORT:8080}
   forward-headers-strategy: framework
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
   datasource:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:55432/trpg}
     username: ${DATABASE_USER:trpg}

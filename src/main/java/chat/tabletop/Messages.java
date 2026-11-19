@@ -3,7 +3,6 @@ package chat.tabletop;
 import java.util.List;
 import java.util.Map;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -97,7 +96,6 @@ class Messages {
 }
 
 @RestController
-@Profile("!realtime")
 @RequestMapping("/api")
 class MessagesController {
     private final Messages messages;

@@ -3,6 +3,10 @@ package chat.tabletop;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.net.URI;
 import java.util.List;
 import java.util.Locale;
@@ -10,19 +14,21 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
 import org.springframework.core.MethodParameter;
 import org.springframework.web.bind.support.WebDataBinderFactory;
-import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.TYPE, ElementType.METHOD})
+@interface PlatformAdmin {}
+
 @Configuration
-@Profile("!realtime")
 class WebAccess implements WebMvcConfigurer {
     private static final String IDENTITY = Accounts.Identity.class.getName();
     private static final Set<String> PUBLIC = Set.of("/api/auth/login", "/api/auth/register", "/api/auth/forgot",
@@ -49,11 +55,12 @@ class WebAccess implements WebMvcConfigurer {
                 }
                 String path = request.getRequestURI();
                 if (method.equals("POST") && PUBLIC.contains(path)) return true;
+                if (method.equals("GET") && path.equals("/api/announcements/deployment-ready")) return true;
                 var identity = accounts.authenticate(Accounts.sessionToken(request));
                 if (identity.isEmpty()) return reject(response, 401, "请先登录");
-                if (handler instanceof HandlerMethod action
-                        && ModerationController.class.isAssignableFrom(action.getBeanType())
-                        && !identity.get().platformAdmin()) {
+                if (handler instanceof HandlerMethod action && !identity.get().platformAdmin()
+                        && (action.hasMethodAnnotation(PlatformAdmin.class)
+                            || action.getBeanType().isAnnotationPresent(PlatformAdmin.class))) {
                     return reject(response, 403, "需要平台管理员权限");
                 }
                 request.setAttribute(IDENTITY, identity.get());
