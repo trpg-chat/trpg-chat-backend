@@ -1,0 +1,10 @@
+spring:
+  flyway:
+    enabled: false
+  datasource:
+    hikari:
+      maximum-pool-size: 4
+      minimum-idle: 1
+chat:
+  admin-email: ""
+  admin-password: ""
