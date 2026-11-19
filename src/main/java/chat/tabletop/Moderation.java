@@ -1,8 +1,10 @@
 package chat.tabletop;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -80,7 +82,11 @@ class ModerationController {
     }
 
     private String search(String value) {
-        if (value.length() > 100 || value.indexOf(0) >= 0) throw ApiException.invalid("搜索内容过长或格式无效");
+        return search(value, 100);
+    }
+
+    private String search(String value, int maxLength) {
+        if (value.length() > maxLength || value.indexOf(0) >= 0) throw ApiException.invalid("搜索内容过长或格式无效");
         return value.strip();
     }
 
@@ -139,19 +145,31 @@ class ModerationController {
     @GetMapping("/audit")
     Map<String, Object> audit(@RequestParam(defaultValue = "") String q,
                               @RequestParam(defaultValue = "") String action,
+                              @RequestParam(defaultValue = "") String account,
+                              @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) OffsetDateTime from,
+                              @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) OffsetDateTime before,
                               @RequestParam(defaultValue = "0") int page) {
         String query = search(q);
         String operation = search(action);
+        String accountQuery = search(account, 254);
+        if (from != null && before != null && !from.isBefore(before)) {
+            throw ApiException.invalid("开始时间须早于结束时间");
+        }
         return page(db.rows("""
-                SELECT a.id,a.actor_id,u.name AS actor_name,a.action,a.target_type,a.target_id,a.target_name,
+                SELECT a.id,a.actor_id,u.name AS actor_name,u.email AS actor_email,
+                       a.action,a.target_type,a.target_id,a.target_name,
                        a.reason,a.created_at
                 FROM audit_log a JOIN users u ON u.id=a.actor_id
                 WHERE (?='' OR a.action=?)
                   AND (?='' OR position(lower(?) in lower(u.name))>0
                             OR position(lower(?) in lower(a.target_name))>0
                             OR position(lower(?) in lower(a.reason))>0)
+                  AND (?='' OR position(lower(?) in lower(u.email))>0 OR a.actor_id::text=?)
+                  AND a.created_at >= COALESCE(?, '-infinity'::timestamptz)
+                  AND a.created_at < COALESCE(?, 'infinity'::timestamptz)
                 ORDER BY a.id DESC LIMIT ? OFFSET ?
-                """, operation, operation, query, query, query, query, PAGE_SIZE + 1, offset(page)));
+                """, operation, operation, query, query, query, query, accountQuery, accountQuery, accountQuery,
+                from, before, PAGE_SIZE + 1, offset(page)));
     }
 
     @PatchMapping("/users/{id}")

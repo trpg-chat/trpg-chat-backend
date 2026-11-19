@@ -37,6 +37,7 @@ class Accounts implements ApplicationRunner {
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
     private final String dummyHash = passwords.encode("nonexistent account");
     private final Database db;
+    private final AuditLog audit;
     private final ApplicationEventPublisher events;
     private final ObjectProvider<JavaMailSender> mail;
     private final String adminEmail;
@@ -45,11 +46,12 @@ class Accounts implements ApplicationRunner {
     private final String from;
     private final boolean secureCookie;
 
-    Accounts(Database db, ObjectProvider<JavaMailSender> mail, ApplicationEventPublisher events,
+    Accounts(Database db, AuditLog audit, ObjectProvider<JavaMailSender> mail, ApplicationEventPublisher events,
              @Value("${chat.admin-email}") String adminEmail, @Value("${chat.admin-password}") String adminPassword,
              @Value("${chat.public-url}") String publicUrl, @Value("${chat.mail-from}") String from,
              @Value("${chat.cookie-secure}") boolean secureCookie) {
         this.db = db;
+        this.audit = audit;
         this.events = events;
         this.mail = mail;
         this.adminEmail = adminEmail;
@@ -115,21 +117,42 @@ class Accounts implements ApplicationRunner {
         return user;
     }
 
+    record LoginAttempt(Map<String, Object> user, ApiException failure) {
+        Map<String, Object> result() {
+            if (failure != null) throw failure;
+            return user;
+        }
+    }
+
     @Transactional
-    Map<String, Object> login(String email, String password, HttpServletResponse response) {
-        String normalized = Input.email(email);
-        String validated = Input.password(password);
-        var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE email=? FOR SHARE", normalized);
+    LoginAttempt login(String email, String password, HttpServletResponse response) {
+        var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE email=? FOR SHARE", email);
+        String validated;
+        try {
+            validated = Input.password(password);
+        } catch (ApiException failure) {
+            row.ifPresent(user -> auditAdminSession(user, "ADMIN_LOGIN_FAILED", "密码格式无效"));
+            return new LoginAttempt(null, failure);
+        }
         String storedHash = row.map(user -> (String) user.get("passwordHash")).orElse(dummyHash);
         boolean matches = passwords.matches(validated, storedHash);
         if (!matches || row.isEmpty() || Boolean.TRUE.equals(row.get().get("banned"))) {
-            throw new ApiException(401, "邮箱或密码不正确，或账号已停用");
+            row.ifPresent(user -> auditAdminSession(user, "ADMIN_LOGIN_FAILED", "凭据无效或账号已停用"));
+            return new LoginAttempt(null, new ApiException(401, "邮箱或密码不正确，或账号已停用"));
         }
         var user = row.get();
+        auditAdminSession(user, "ADMIN_LOGIN_SUCCEEDED", "");
         openSession((long) user.get("id"), response);
         user.remove("passwordHash");
         user.remove("banned");
-        return user;
+        return new LoginAttempt(user, null);
+    }
+
+    private void auditAdminSession(Map<String, Object> user, String action, String reason) {
+        if (Boolean.TRUE.equals(user.get("platformAdmin"))) {
+            long id = (long) user.get("id");
+            audit.record(id, action, "USER", id, (String) user.get("name"), reason);
+        }
     }
 
     private void openSession(long user, HttpServletResponse response) {
@@ -140,9 +163,20 @@ class Accounts implements ApplicationRunner {
         cookie(response, token, SESSION_LIFETIME);
     }
 
+    @Transactional
     void logout(String token, HttpServletResponse response) {
-        if (token != null && db.update("DELETE FROM sessions WHERE token_hash=?", hash(token)) > 0) {
-            events.publishEvent(new Rooms.AccessChanged());
+        if (token != null) {
+            String digest = hash(token);
+            // Keep the same lock order as password resets and bans.
+            var user = db.find("""
+                    SELECT u.id,u.name,(u.platform_admin AND NOT u.banned AND s.expires_at>now()) AS platform_admin
+                    FROM sessions s JOIN users u ON u.id=s.user_id
+                    WHERE s.token_hash=? FOR SHARE OF u
+                    """, digest);
+            if (user.isPresent() && db.update("DELETE FROM sessions WHERE token_hash=?", digest) > 0) {
+                auditAdminSession(user.get(), "ADMIN_LOGOUT", "");
+                events.publishEvent(new Rooms.AccessChanged());
+            }
         }
         cookie(response, "", Duration.ZERO);
     }
@@ -218,8 +252,10 @@ class AuthController {
     @PostMapping("/login")
     Map<String, Object> login(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
         redis.limit("login-ip", request.getRemoteAddr(), 30, 300);
-        redis.limit("login-email", Input.email(body.email()), 12, 300);
-        return accounts.login(body.email(), body.password(), response);
+        String email = Input.email(body.email());
+        redis.limit("login-email", email, 12, 300);
+        // Convert rejected attempts to HTTP errors after their audit transaction commits.
+        return accounts.login(email, body.password(), response).result();
     }
 
     @PostMapping("/logout")
