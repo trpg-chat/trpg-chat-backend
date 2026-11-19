@@ -18,6 +18,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseCookie;
 import org.springframework.mail.MailException;
@@ -155,6 +156,16 @@ class Accounts implements ApplicationRunner {
         }
     }
 
+    void auditLimitedLogin(String email, String reason) {
+        try {
+            audit.recordLimitedAdminLogin(Input.email(email), reason);
+        } catch (ApiException invalidEmail) {
+            // An IP limit can reject the request before email validation.
+        } catch (DataAccessException error) {
+            LoggerFactory.getLogger(Accounts.class).warn("Could not write rate-limited login audit record");
+        }
+    }
+
     private void openSession(long user, HttpServletResponse response) {
         String token = randomToken();
         db.update("DELETE FROM sessions WHERE user_id=? AND expires_at<=now()", user);
@@ -251,9 +262,15 @@ class AuthController {
 
     @PostMapping("/login")
     Map<String, Object> login(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
-        redis.limit("login-ip", request.getRemoteAddr(), 30, 300);
+        if (redis.rateLimited("login-ip", request.getRemoteAddr(), 30, 300)) {
+            accounts.auditLimitedLogin(body.email(), "IP 登录频率超过限制");
+            throw ApiException.rateLimited();
+        }
         String email = Input.email(body.email());
-        redis.limit("login-email", email, 12, 300);
+        if (redis.rateLimited("login-email", email, 12, 300)) {
+            accounts.auditLimitedLogin(email, "账号登录频率超过限制");
+            throw ApiException.rateLimited();
+        }
         // Convert rejected attempts to HTTP errors after their audit transaction commits.
         return accounts.login(email, body.password(), response).result();
     }

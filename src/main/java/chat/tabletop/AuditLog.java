@@ -18,4 +18,12 @@ class AuditLog {
                 INSERT INTO audit_log(actor_id,action,target_type,target_id,target_name,reason) VALUES (?,?,?,?,?,?)
                 """, actor, action, targetType, targetId, targetName, reason);
     }
+
+    void recordLimitedAdminLogin(String email, String reason) {
+        db.update("""
+                INSERT INTO audit_log(actor_id,action,target_type,target_id,target_name,reason)
+                SELECT id,'ADMIN_LOGIN_LIMITED','USER',id,name,?
+                FROM users WHERE email=? AND platform_admin
+                """, reason, email);
+    }
 }

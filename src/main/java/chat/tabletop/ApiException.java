@@ -20,6 +20,7 @@ final class ApiException extends RuntimeException {
     static ApiException missing() { return new ApiException(404, "找不到该资源"); }
     static ApiException forbidden() { return new ApiException(403, "没有执行此操作的权限"); }
     static ApiException invalid(String message) { return new ApiException(400, message); }
+    static ApiException rateLimited() { return new ApiException(429, "操作太频繁，请稍后再试"); }
 }
 
 @RestControllerAdvice
