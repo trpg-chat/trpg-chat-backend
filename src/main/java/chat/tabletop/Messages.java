@@ -3,6 +3,7 @@ package chat.tabletop;
 import java.util.List;
 import java.util.Map;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,7 +17,7 @@ class Messages {
             FROM messages m JOIN users u ON u.id=m.author_id
             """;
 
-    record Updated(long channel, Map<String, Object> message) {}
+    record Updated(Map<String, Object> message) {}
 
     private final Database db;
     private final Rooms rooms;
@@ -61,7 +62,7 @@ class Messages {
         lockRoom(channel, user);
         long id = (long) db.one("INSERT INTO messages(channel_id,author_id,body) VALUES (?,?,?) RETURNING id",
                 channel, user, body).get("id");
-        return publish(channel, id);
+        return publish(id);
     }
 
     @Transactional
@@ -74,12 +75,12 @@ class Messages {
                 UPDATE messages SET body=?,deleted=?,edited_at=clock_timestamp()
                 WHERE id=? AND NOT deleted RETURNING id
                 """, delete ? "" : Input.required(text, 4000, "消息"), delete, id);
-        return publish(channel, id);
+        return publish(id);
     }
 
-    private Map<String, Object> publish(long channel, long id) {
+    private Map<String, Object> publish(long id) {
         var message = db.one(QUERY + " WHERE m.id=?", id);
-        events.publishEvent(new Updated(channel, message));
+        events.publishEvent(new Updated(message));
         return message;
     }
 
@@ -96,6 +97,7 @@ class Messages {
 }
 
 @RestController
+@Profile("!realtime")
 @RequestMapping("/api")
 class MessagesController {
     private final Messages messages;

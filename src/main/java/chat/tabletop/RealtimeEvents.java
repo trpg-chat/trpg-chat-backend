@@ -1,0 +1,45 @@
+package chat.tabletop;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Map;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
+
+@Component
+@Profile("!realtime")
+class RealtimeEvents {
+    static final ChannelTopic TOPIC = new ChannelTopic("trpg-chat:realtime:v1");
+
+    private final StringRedisTemplate redis;
+    private final ObjectMapper json;
+
+    RealtimeEvents(StringRedisTemplate redis, ObjectMapper json) {
+        this.redis = redis;
+        this.json = json;
+    }
+
+    @TransactionalEventListener
+    void messageUpdated(Messages.Updated updated) {
+        publish(Map.of("type", "message", "message", updated.message()));
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)
+    void accessChanged(Rooms.AccessChanged event) {
+        publish(Map.of("type", "access"));
+    }
+
+    private void publish(Map<String, Object> event) {
+        try {
+            redis.convertAndSend(TOPIC.getTopic(), json.writeValueAsString(event));
+        } catch (DataAccessException | JsonProcessingException error) {
+            // PostgreSQL has already committed. A failed notification must not report a failed write.
+            LoggerFactory.getLogger(RealtimeEvents.class).warn("Unable to publish a realtime event", error);
+        }
+    }
+}

@@ -1,19 +1,32 @@
 package chat.tabletop;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.core.task.SimpleAsyncTaskExecutor;
+import org.springframework.data.redis.connection.Message;
+import org.springframework.data.redis.connection.MessageListener;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.SubscriptionListener;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.TextMessage;
@@ -27,10 +40,13 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
 
 @Component
-class Realtime extends TextWebSocketHandler {
+@Profile("!api")
+class Realtime extends TextWebSocketHandler implements MessageListener, SubscriptionListener {
     private record Connection(WebSocketSession socket, long channel, long user, String token) {}
 
     private final Map<String, Connection> sessions = new ConcurrentHashMap<>();
+    private final AtomicBoolean subscribedBefore = new AtomicBoolean();
+    private final AtomicBoolean resync = new AtomicBoolean();
     private final Accounts accounts;
     private final Rooms rooms;
     private final RedisState redis;
@@ -78,11 +94,28 @@ class Realtime extends TextWebSocketHandler {
         if (connection != null) close(connection, CloseStatus.SERVER_ERROR);
     }
 
-    @TransactionalEventListener
-    void publish(Messages.Updated updated) throws JsonProcessingException {
-        var data = new TextMessage(json.writeValueAsString(Map.of("type", "message", "message", updated.message())));
+    @Override
+    public void onMessage(Message notification, byte[] pattern) {
+        byte[] body = notification.getBody();
+        try {
+            var event = json.readTree(body);
+            if (event == null) return;
+            switch (event.path("type").asText()) {
+                case "message" -> {
+                    long channel = event.path("message").path("channelId").asLong();
+                    if (channel > 0) broadcast(channel, new TextMessage(body));
+                }
+                case "access" -> sessions.values().forEach(this::verify);
+                default -> { }
+            }
+        } catch (IOException error) {
+            LoggerFactory.getLogger(Realtime.class).warn("Unable to decode a realtime event");
+        }
+    }
+
+    private void broadcast(long channel, TextMessage data) {
         for (var connection : sessions.values()) {
-            if (connection.channel() != updated.channel() || !verify(connection)) continue;
+            if (connection.channel() != channel || !verify(connection)) continue;
             try {
                 connection.socket().sendMessage(data);
             } catch (IOException | IllegalStateException error) {
@@ -91,13 +124,22 @@ class Realtime extends TextWebSocketHandler {
         }
     }
 
-    @TransactionalEventListener(fallbackExecution = true)
-    void checkAccess(Rooms.AccessChanged event) {
-        for (var connection : sessions.values()) verify(connection);
+    @Override
+    public void onChannelSubscribed(byte[] channel, long count) {
+        if (subscribedBefore.getAndSet(true)) requireResync();
+    }
+
+    void requireResync() {
+        resync.set(true);
     }
 
     @Scheduled(fixedDelay = 15000)
     void heartbeat() {
+        if (resync.getAndSet(false)) {
+            // Redis Pub/Sub cannot replay gaps. Reconnecting clients reload PostgreSQL history.
+            reconnectClients();
+            return;
+        }
         for (var connection : sessions.values()) {
             if (!verify(connection)) continue;
             try {
@@ -107,6 +149,11 @@ class Realtime extends TextWebSocketHandler {
                 close(connection, CloseStatus.SERVER_ERROR);
             }
         }
+    }
+
+    @PreDestroy
+    void reconnectClients() {
+        sessions.values().forEach(connection -> close(connection, CloseStatus.SERVICE_RESTARTED));
     }
 
     private boolean verify(Connection connection) {
@@ -128,6 +175,7 @@ class Realtime extends TextWebSocketHandler {
 @Configuration
 @EnableWebSocket
 @EnableScheduling
+@Profile("!api")
 class SocketConfig implements WebSocketConfigurer {
     private final Realtime realtime;
     private final Accounts accounts;
@@ -137,6 +185,39 @@ class SocketConfig implements WebSocketConfigurer {
         this.realtime = realtime;
         this.accounts = accounts;
         this.redis = redis;
+    }
+
+    @Bean(defaultCandidate = false)
+    ThreadPoolTaskExecutor realtimeDispatchExecutor() {
+        var executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(512);
+        executor.setThreadNamePrefix("realtime-dispatch-");
+        executor.setRejectedExecutionHandler((task, pool) -> realtime.requireResync());
+        return executor;
+    }
+
+    @Bean(defaultCandidate = false)
+    SimpleAsyncTaskExecutor realtimeSubscriptionExecutor() {
+        return new SimpleAsyncTaskExecutor("realtime-subscription-");
+    }
+
+    @Bean
+    RedisMessageListenerContainer realtimeSubscriptions(RedisConnectionFactory connections,
+            @Qualifier("realtimeDispatchExecutor") ThreadPoolTaskExecutor dispatch,
+            @Qualifier("realtimeSubscriptionExecutor") SimpleAsyncTaskExecutor subscription) {
+        var listener = new RedisMessageListenerContainer();
+        listener.setConnectionFactory(connections);
+        listener.setTaskExecutor(dispatch);
+        listener.setSubscriptionExecutor(subscription);
+        listener.addMessageListener(realtime, RealtimeEvents.TOPIC);
+        return listener;
+    }
+
+    @Bean
+    HealthIndicator realtimeSubscriptionHealth(RedisMessageListenerContainer realtimeSubscriptions) {
+        return () -> realtimeSubscriptions.isListening() ? Health.up().build() : Health.down().build();
     }
 
     @Override
