@@ -113,8 +113,14 @@ class Accounts implements ApplicationRunner {
     @Transactional
     Map<String, Object> register(String email, String password, String name, String qqNumber, HttpServletResponse response) {
         String validatedQqNumber = Input.qqNumber(qqNumber);
-        var user = db.one("INSERT INTO users(email,password_hash,name,qq_number) VALUES (?,?,?,?) RETURNING " + USER_FIELDS,
-                Input.email(email), passwords.encode(Input.password(password)), Input.required(name, 40, "昵称"), validatedQqNumber);
+        String validatedEmail = email == null || email.isBlank() ? null : Input.email(email.strip());
+        var user = db.find("""
+                INSERT INTO users(email,password_hash,name,qq_number) VALUES (?,?,?,?)
+                ON CONFLICT (qq_number) WHERE email IS NULL DO NOTHING
+                RETURNING
+                """ + USER_FIELDS, validatedEmail, passwords.encode(Input.password(password)),
+                Input.required(name, 40, "昵称"), validatedQqNumber)
+                .orElseThrow(() -> new ApiException(409, "该 QQ 号已用于登录，请直接登录或填写邮箱注册"));
         openSession((long) user.get("id"), response);
         return user;
     }
@@ -127,8 +133,9 @@ class Accounts implements ApplicationRunner {
     }
 
     @Transactional
-    LoginAttempt login(String email, String password, HttpServletResponse response) {
-        var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE email=? FOR SHARE", email);
+    LoginAttempt login(String identifier, boolean byQq, String password, HttpServletResponse response) {
+        String condition = byQq ? "qq_number=? AND email IS NULL" : "email=?";
+        var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE " + condition + " FOR SHARE", identifier);
         String validated;
         try {
             validated = Input.password(password);
@@ -140,7 +147,7 @@ class Accounts implements ApplicationRunner {
         boolean matches = passwords.matches(validated, storedHash);
         if (!matches || row.isEmpty() || Boolean.TRUE.equals(row.get().get("banned"))) {
             row.ifPresent(user -> auditAdminSession(user, "ADMIN_LOGIN_FAILED", "凭据无效或账号已停用"));
-            return new LoginAttempt(null, new ApiException(401, "邮箱或密码不正确，或账号已停用"));
+            return new LoginAttempt(null, new ApiException(401, "登录账号或密码不正确，或账号已停用"));
         }
         var user = row.get();
         auditAdminSession(user, "ADMIN_LOGIN_SUCCEEDED", "");
@@ -251,7 +258,7 @@ class AuthController {
     }
 
     record Registration(String email, String password, String name, String qqNumber) {}
-    record Credentials(String email, String password) {}
+    record Credentials(String email, String qqNumber, String password) {}
     record Profile(String name, String avatarUrl) {}
     record Email(String email) {}
     record Reset(String token, String password) {}
@@ -264,17 +271,18 @@ class AuthController {
 
     @PostMapping("/login")
     Map<String, Object> login(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
+        boolean byQq = body.qqNumber() != null;
         if (redis.rateLimited("login-ip", request.getRemoteAddr(), 30, 300)) {
-            accounts.auditLimitedLogin(body.email(), "IP 登录频率超过限制");
+            if (!byQq) accounts.auditLimitedLogin(body.email(), "IP 登录频率超过限制");
             throw ApiException.rateLimited();
         }
-        String email = Input.email(body.email());
-        if (redis.rateLimited("login-email", email, 12, 300)) {
-            accounts.auditLimitedLogin(email, "账号登录频率超过限制");
+        String identifier = byQq ? Input.qqNumber(body.qqNumber()) : Input.email(body.email());
+        if (redis.rateLimited(byQq ? "login-qq" : "login-email", identifier, 12, 300)) {
+            if (!byQq) accounts.auditLimitedLogin(identifier, "账号登录频率超过限制");
             throw ApiException.rateLimited();
         }
         // Convert rejected attempts to HTTP errors after their audit transaction commits.
-        return accounts.login(email, body.password(), response).result();
+        return accounts.login(identifier, byQq, body.password(), response).result();
     }
 
     @PostMapping("/logout")
