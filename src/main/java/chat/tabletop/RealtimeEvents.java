@@ -32,6 +32,11 @@ class RealtimeEvents {
         publish(Map.of("type", "pins", "channelId", updated.channelId()));
     }
 
+    @TransactionalEventListener
+    void readChanged(Messages.ReadChanged updated) {
+        publish(Map.of("type", "read", "userId", updated.userId()));
+    }
+
     @TransactionalEventListener(fallbackExecution = true)
     void accessChanged(Rooms.AccessChanged event) {
         publish(Map.of("type", "access"));

@@ -34,6 +34,7 @@ class Messages {
 
     record Updated(Map<String, Object> message) {}
     record PinsChanged(long channelId) {}
+    record ReadChanged(long userId) {}
 
     private final Database db;
     private final Rooms rooms;
@@ -83,7 +84,7 @@ class Messages {
 
     @Transactional
     Map<String, Object> markRead(long channel, long user, long message) {
-        return db.one("""
+        var position = db.one("""
                 INSERT INTO channel_reads(channel_id,user_id,last_read_message_id)
                 SELECT m.channel_id,?,m.id FROM messages m
                 """ + VISIBLE + """
@@ -92,6 +93,8 @@ class Messages {
                   last_read_message_id=GREATEST(channel_reads.last_read_message_id,EXCLUDED.last_read_message_id)
                 RETURNING last_read_message_id
                 """, user, channel, user, message);
+        events.publishEvent(new ReadChanged(user));
+        return position;
     }
 
     @Transactional(readOnly = true)

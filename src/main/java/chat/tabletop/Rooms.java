@@ -146,7 +146,7 @@ class Rooms {
             reorder("channels", "server_id=? AND category_id IS NOT DISTINCT FROM CAST(? AS bigint) AND NOT archived",
                     id, position, server, category);
         }
-        if (restricted) changed();
+        changed();
         return db.one("SELECT " + CHANNEL + " FROM channels WHERE id=?", id);
     }
 
@@ -200,8 +200,8 @@ class Rooms {
                 SELECT i.code FROM invites i JOIN servers s ON s.id=i.server_id
                 WHERE i.code=? AND i.expires_at>now() AND NOT s.disabled
                 """, code).orElseThrow(() -> new ApiException(404, "邀请不存在或已失效"));
-        db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'MEMBER') ON CONFLICT DO NOTHING",
-                server, user);
+        if (db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'MEMBER') ON CONFLICT DO NOTHING",
+                server, user) > 0) changed();
         return membership(server, user);
     }
 
@@ -229,6 +229,16 @@ class Rooms {
 @RestController
 @RequestMapping("/api")
 class RoomsController {
+    private static final String READ_POSITIONS = """
+            LEFT JOIN channel_reads reading ON reading.channel_id=c.id AND reading.user_id=me.user_id
+            LEFT JOIN LATERAL (
+              SELECT message.id FROM messages message
+              WHERE message.channel_id=c.id AND message.id>COALESCE(reading.last_read_message_id,0)
+                AND message.author_id<>me.user_id AND NOT message.deleted
+              ORDER BY message.id LIMIT 1
+            ) unread ON true
+            """;
+
     private final Database db;
     private final Rooms rooms;
     private final RedisState redis;
@@ -251,6 +261,18 @@ class RoomsController {
         return db.rows("SELECT " + Rooms.SERVER + """
                  FROM servers s JOIN members m ON m.server_id=s.id WHERE m.user_id=? AND NOT s.disabled
                  ORDER BY s.id
+                """, actor.id());
+    }
+
+    @GetMapping("/unread")
+    List<Map<String, Object>> unread(Accounts.Identity actor) {
+        return db.rows("""
+                SELECT c.server_id,c.id AS channel_id,unread.id AS first_unread_id
+                FROM members me JOIN servers s ON s.id=me.server_id JOIN channels c ON c.server_id=s.id
+                JOIN users viewer ON viewer.id=me.user_id
+                """ + READ_POSITIONS + """
+                WHERE me.user_id=? AND NOT s.disabled AND NOT c.archived AND NOT viewer.banned
+                  AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN')) AND unread.id IS NOT NULL
                 """, actor.id());
     }
 
@@ -277,13 +299,7 @@ class RoomsController {
                 JOIN servers s ON s.id=c.server_id
                 JOIN members me ON me.server_id=s.id AND me.user_id=?
                 JOIN users viewer ON viewer.id=me.user_id
-                LEFT JOIN channel_reads reading ON reading.channel_id=c.id AND reading.user_id=me.user_id
-                LEFT JOIN LATERAL (
-                  SELECT message.id FROM messages message
-                  WHERE message.channel_id=c.id AND message.id>COALESCE(reading.last_read_message_id,0)
-                    AND message.author_id<>me.user_id AND NOT message.deleted
-                  ORDER BY message.id LIMIT 1
-                ) unread ON true
+                """ + READ_POSITIONS + """
                 WHERE c.server_id=? AND NOT s.disabled AND NOT c.archived AND NOT viewer.banned
                   AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN'))
                 ORDER BY c.position,c.id
