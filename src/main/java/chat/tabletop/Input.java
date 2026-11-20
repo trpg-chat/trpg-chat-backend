@@ -7,6 +7,7 @@ import java.util.regex.Pattern;
 
 final class Input {
     private static final Pattern EMAIL = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
+    private static final Pattern QQ_NUMBER = Pattern.compile("[1-9][0-9]{4,10}");
 
     static String required(String value, int limit, String field) {
         if (value == null || value.isBlank() || value.length() > limit || value.indexOf(0) >= 0) {
@@ -18,6 +19,14 @@ final class Input {
     static String email(String value) {
         String normalized = required(value, 254, "邮箱").toLowerCase(Locale.ROOT);
         if (!EMAIL.matcher(normalized).matches()) throw ApiException.invalid("请输入有效邮箱");
+        return normalized;
+    }
+
+    static String qqNumber(String value) {
+        String normalized = value == null ? "" : value.strip();
+        if (!QQ_NUMBER.matcher(normalized).matches()) {
+            throw ApiException.invalid("QQ 号须为 5–11 位数字，且不能以 0 开头");
+        }
         return normalized;
     }
 

@@ -111,9 +111,10 @@ class Accounts implements ApplicationRunner {
     }
 
     @Transactional
-    Map<String, Object> register(String email, String password, String name, HttpServletResponse response) {
-        var user = db.one("INSERT INTO users(email,password_hash,name) VALUES (?,?,?) RETURNING " + USER_FIELDS,
-                Input.email(email), passwords.encode(Input.password(password)), Input.required(name, 40, "昵称"));
+    Map<String, Object> register(String email, String password, String name, String qqNumber, HttpServletResponse response) {
+        String validatedQqNumber = Input.qqNumber(qqNumber);
+        var user = db.one("INSERT INTO users(email,password_hash,name,qq_number) VALUES (?,?,?,?) RETURNING " + USER_FIELDS,
+                Input.email(email), passwords.encode(Input.password(password)), Input.required(name, 40, "昵称"), validatedQqNumber);
         openSession((long) user.get("id"), response);
         return user;
     }
@@ -249,15 +250,16 @@ class AuthController {
         this.redis = redis;
     }
 
-    record Credentials(String email, String password, String name) {}
+    record Registration(String email, String password, String name, String qqNumber) {}
+    record Credentials(String email, String password) {}
     record Profile(String name, String avatarUrl) {}
     record Email(String email) {}
     record Reset(String token, String password) {}
 
     @PostMapping("/register")
-    Map<String, Object> register(@RequestBody Credentials body, HttpServletRequest request, HttpServletResponse response) {
+    Map<String, Object> register(@RequestBody Registration body, HttpServletRequest request, HttpServletResponse response) {
         redis.limit("register", request.getRemoteAddr(), 12, 3600);
-        return accounts.register(body.email(), body.password(), body.name(), response);
+        return accounts.register(body.email(), body.password(), body.name(), body.qqNumber(), response);
     }
 
     @PostMapping("/login")
