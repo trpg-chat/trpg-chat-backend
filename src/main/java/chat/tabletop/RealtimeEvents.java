@@ -33,13 +33,24 @@ class RealtimeEvents {
     }
 
     @TransactionalEventListener
+    void tabletopChanged(Tabletop.Changed updated) {
+        publish(Map.of("type", "tabletop", "channelId", updated.channelId()));
+    }
+
+    @TransactionalEventListener
     void readChanged(Messages.ReadChanged updated) {
         publish(Map.of("type", "read", "userId", updated.userId()));
     }
 
     @TransactionalEventListener(fallbackExecution = true)
     void accessChanged(Rooms.AccessChanged event) {
-        publish(Map.of("type", "access"));
+        if (event.serverId() == null) {
+            publish(Map.of("type", "access"));
+        } else if (event.formerMember() == null) {
+            publish(Map.of("type", "access", "serverId", event.serverId()));
+        } else {
+            publish(Map.of("type", "access", "serverId", event.serverId(), "formerMember", event.formerMember()));
+        }
     }
 
     private void publish(Map<String, Object> event) {

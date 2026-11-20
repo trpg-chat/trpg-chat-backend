@@ -1,5 +1,7 @@
 package chat.tabletop;
 
+import static chat.tabletop.Permissions.*;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -11,49 +13,44 @@ import org.springframework.web.bind.annotation.*;
 
 @Service
 class Rooms {
-    record AccessChanged() {}
+    record AccessChanged(Long serverId, Long formerMember) {
+        AccessChanged() { this(null, null); }
+        AccessChanged(long serverId) { this(serverId, null); }
+    }
     static final String SERVER = "s.id,s.name,s.icon_url,m.role";
-    static final String CHANNEL = "id,name,category_id,position,private_channel";
+    static final String CHANNEL = "id,name,category_id,position,private_channel,kind";
 
     private final Database db;
     private final ApplicationEventPublisher events;
+    private final Permissions permissions;
 
-    Rooms(Database db, ApplicationEventPublisher events) {
+    Rooms(Database db, ApplicationEventPublisher events, Permissions permissions) {
         this.db = db;
         this.events = events;
+        this.permissions = permissions;
     }
 
     Map<String, Object> membership(long server, long user) {
-        return db.one("SELECT " + SERVER + """
+        var serverRow = db.one("SELECT " + SERVER + ", " + """
+                 array_to_string(trpg_server_permissions(s.id,u.id), ',') AS permissions
                  FROM servers s JOIN members m ON m.server_id=s.id JOIN users u ON u.id=m.user_id
                  WHERE s.id=? AND m.user_id=? AND NOT s.disabled AND NOT u.banned
                 """, server, user);
-    }
-
-    Map<String, Object> channel(long id, long user) {
-        return db.one("""
-                SELECT c.id,c.server_id,c.category_id,c.private_channel,m.role FROM channels c
-                JOIN servers s ON s.id=c.server_id JOIN members m ON m.server_id=s.id
-                JOIN users u ON u.id=m.user_id
-                WHERE c.id=? AND m.user_id=? AND NOT s.disabled AND NOT c.archived AND NOT u.banned
-                  AND (NOT c.private_channel OR m.role IN ('ADMIN','OWNER'))
-                """, id, user);
-    }
-
-    void manager(long server, long user) {
-        if ("MEMBER".equals(membership(server, user).get("role"))) throw ApiException.forbidden();
-    }
-
-    void lockServer(long id) {
-        db.one("SELECT id FROM servers WHERE id=? FOR UPDATE", id);
+        serverRow.put("permissions", split(serverRow.get("permissions")));
+        return serverRow;
     }
 
     void changed() {
         events.publishEvent(new AccessChanged());
     }
 
+    private void changed(long server) {
+        events.publishEvent(new AccessChanged(server));
+    }
+
     @Transactional
     Map<String, Object> create(long actor, String name, String icon) {
+        db.one("SELECT id FROM users WHERE id=? AND NOT banned FOR SHARE", actor);
         long id = (long) db.one("INSERT INTO servers(name,icon_url,owner_id) VALUES (?,?,?) RETURNING id",
                 Input.required(name, 60, "服务器名称"), Input.imageUrl(icon), actor).get("id");
         db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'OWNER')", id, actor);
@@ -63,39 +60,39 @@ class Rooms {
 
     @Transactional
     Map<String, Object> edit(long server, long actor, String name, String icon) {
-        lockServer(server);
-        manager(server, actor);
+        permissions.lockServer(server, actor).require(MANAGE_SERVER);
         db.update("UPDATE servers SET name=?,icon_url=? WHERE id=?",
                 Input.required(name, 60, "服务器名称"), Input.imageUrl(icon), server);
+        changed(server);
         return membership(server, actor);
     }
 
     @Transactional
     Map<String, Object> category(long server, long actor, String name) {
-        lockServer(server);
-        manager(server, actor);
-        return db.one("""
+        permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
+        var category = db.one("""
                 INSERT INTO categories(server_id,name,position)
                 SELECT ?,?,COALESCE(MAX(position)+1,0) FROM categories WHERE server_id=?
                 RETURNING id,name,position
                 """, server, Input.required(name, 60, "分类名称"), server);
+        changed(server);
+        return category;
     }
 
     @Transactional
     Map<String, Object> editCategory(long id, long actor, String name, Integer position) {
         long server = categoryServer(id);
-        lockServer(server);
-        manager(server, actor);
+        permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
         db.update("UPDATE categories SET name=? WHERE id=?", Input.required(name, 60, "分类名称"), id);
         if (position != null) reorder("categories", "server_id=?", id, position, server);
+        changed(server);
         return db.one("SELECT id,name,position FROM categories WHERE id=?", id);
     }
 
     @Transactional
     void removeCategory(long id, long actor) {
         long server = categoryServer(id);
-        lockServer(server);
-        manager(server, actor);
+        permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
         db.update("""
                 WITH moved AS (
                   SELECT id, row_number() OVER (ORDER BY position,id) AS n FROM channels WHERE category_id=?
@@ -106,6 +103,7 @@ class Rooms {
                 FROM moved,root WHERE channels.id=moved.id
                 """, id, server);
         db.update("DELETE FROM categories WHERE id=?", id);
+        changed(server);
     }
 
     private long categoryServer(long id) {
@@ -117,23 +115,30 @@ class Rooms {
     }
 
     @Transactional
-    Map<String, Object> createChannel(long server, long actor, String name, Long category, boolean restricted) {
-        lockServer(server);
-        manager(server, actor);
+    Map<String, Object> createChannel(long server, long actor, String name, Long category, boolean restricted, String kind) {
+        String type = kind == null ? "TEXT" : kind;
+        if (!Set.of("TEXT", "TABLETOP").contains(type)) throw ApiException.invalid("无效的频道类型");
+        permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
         validateCategory(server, category);
-        return db.one("""
-                INSERT INTO channels(server_id,category_id,name,private_channel,position)
-                SELECT ?,?,?,?,COALESCE(MAX(position)+1,0) FROM channels
+        var channel = db.one("""
+                INSERT INTO channels(server_id,category_id,name,private_channel,kind,position)
+                SELECT ?,?,?,?,?,COALESCE(MAX(position)+1,0) FROM channels
                 WHERE server_id=? AND category_id IS NOT DISTINCT FROM CAST(? AS bigint) AND NOT archived
                 RETURNING
-                """ + CHANNEL, server, category, Input.required(name, 60, "频道名称"), restricted, server, category);
+                """ + CHANNEL, server, category, Input.required(name, 60, "频道名称"), restricted, type, server, category);
+        changed(server);
+        return withChannelGrants(channel, actor);
     }
 
     @Transactional
-    Map<String, Object> editChannel(long id, long actor, String name, Long category, Integer position, boolean restricted) {
-        long server = channelServer(id);
-        lockServer(server);
-        manager(server, actor);
+    Map<String, Object> editChannel(long id, long actor, String name, Long category, Integer position, Boolean requestedPrivacy) {
+        var room = permissions.lockChannel(id, actor, MANAGE_CHANNELS);
+        long server = (long) room.get("serverId");
+        boolean previousPrivacy = (boolean) room.get("privateChannel");
+        boolean restricted = requestedPrivacy == null ? previousPrivacy : requestedPrivacy;
+        if (restricted != previousPrivacy) {
+            permissions.server(server, actor).require(MANAGE_ROLES);
+        }
         validateCategory(server, category);
         db.one("""
                 UPDATE channels SET name=?,private_channel=?,
@@ -146,8 +151,15 @@ class Rooms {
             reorder("channels", "server_id=? AND category_id IS NOT DISTINCT FROM CAST(? AS bigint) AND NOT archived",
                     id, position, server, category);
         }
-        changed();
-        return db.one("SELECT " + CHANNEL + " FROM channels WHERE id=?", id);
+        changed(server);
+        return withChannelGrants(db.one("SELECT " + CHANNEL + " FROM channels WHERE id=?", id), actor);
+    }
+
+    private Map<String, Object> withChannelGrants(Map<String, Object> channel, long user) {
+        var row = db.one("SELECT array_to_string(trpg_channel_permissions(?,?), ',') AS permissions",
+                channel.get("id"), user);
+        channel.put("permissions", split(row.get("permissions")));
+        return channel;
     }
 
     private void reorder(String table, String scope, long id, int position, Object... scopeArgs) {
@@ -161,22 +173,16 @@ class Rooms {
 
     @Transactional
     void removeChannel(long id, long actor) {
-        long server = channelServer(id);
-        lockServer(server);
-        manager(server, actor);
+        var room = permissions.lockChannel(id, actor, MANAGE_CHANNELS);
+        long server = (long) room.get("serverId");
         db.update("UPDATE channels SET archived=true WHERE id=?", id);
-        changed();
-    }
-
-    private long channelServer(long id) {
-        return (long) db.one("SELECT server_id FROM channels WHERE id=? AND NOT archived", id).get("serverId");
+        changed(server);
     }
 
     @Transactional
     Map<String, Object> invite(long server, long actor, int hours) {
         if (hours < 1 || hours > 168) throw ApiException.invalid("邀请有效期须为 1 至 168 小时");
-        lockServer(server);
-        manager(server, actor);
+        permissions.lockServer(server, actor).require(MANAGE_INVITES);
         return db.one("""
                 INSERT INTO invites(code,server_id,expires_at)
                 VALUES (?,?,now()+(? * interval '1 hour')) RETURNING code,expires_at
@@ -185,8 +191,7 @@ class Rooms {
 
     @Transactional
     void revoke(long server, long actor, String code) {
-        lockServer(server);
-        manager(server, actor);
+        permissions.lockServer(server, actor).require(MANAGE_INVITES);
         db.update("DELETE FROM invites WHERE server_id=? AND code=?", server, code);
     }
 
@@ -195,34 +200,37 @@ class Rooms {
         var invite = db.find("SELECT server_id FROM invites WHERE code=? AND expires_at>now()", code)
                 .orElseThrow(() -> new ApiException(404, "邀请不存在或已失效"));
         long server = (long) invite.get("serverId");
-        lockServer(server);
+        db.one("SELECT id FROM servers WHERE id=? FOR UPDATE", server);
+        db.one("SELECT id FROM users WHERE id=? AND NOT banned FOR SHARE", user);
         db.find("""
                 SELECT i.code FROM invites i JOIN servers s ON s.id=i.server_id
                 WHERE i.code=? AND i.expires_at>now() AND NOT s.disabled
                 """, code).orElseThrow(() -> new ApiException(404, "邀请不存在或已失效"));
         if (db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'MEMBER') ON CONFLICT DO NOTHING",
-                server, user) > 0) changed();
+                server, user) > 0) changed(server);
         return membership(server, user);
     }
 
     @Transactional
     void member(long server, long actor, long target, String role) {
-        lockServer(server);
-        String actorRole = (String) membership(server, actor).get("role");
-        String targetRole = (String) db.one("SELECT role FROM members WHERE server_id=? AND user_id=?", server, target).get("role");
+        var authority = permissions.lockServer(server, actor);
+        String targetRole = permissions.memberRole(server, target);
         if ("OWNER".equals(targetRole)) {
             throw ApiException.invalid("服主不能退出或被移除");
         }
         if (role == null) {
-            if (actor != target && !"OWNER".equals(actorRole)
-                    && !("ADMIN".equals(actorRole) && "MEMBER".equals(targetRole))) throw ApiException.forbidden();
+            if (actor != target) {
+                authority.require(MANAGE_MEMBERS);
+                if (!permissions.canManageMember(authority, target, targetRole)) throw ApiException.forbidden();
+            }
             db.update("DELETE FROM members WHERE server_id=? AND user_id=?", server, target);
+            events.publishEvent(new AccessChanged(server, target));
         } else {
-            if (!"OWNER".equals(actorRole)) throw ApiException.forbidden();
+            if (!authority.owner()) throw ApiException.forbidden();
             if (!Set.of("MEMBER", "ADMIN").contains(role)) throw ApiException.invalid("无效的成员角色");
             db.update("UPDATE members SET role=? WHERE server_id=? AND user_id=?", role, server, target);
+            changed(server);
         }
-        changed();
     }
 }
 
@@ -242,16 +250,18 @@ class RoomsController {
     private final Database db;
     private final Rooms rooms;
     private final RedisState redis;
+    private final Permissions permissions;
 
-    RoomsController(Database db, Rooms rooms, RedisState redis) {
+    RoomsController(Database db, Rooms rooms, RedisState redis, Permissions permissions) {
         this.db = db;
         this.rooms = rooms;
         this.redis = redis;
+        this.permissions = permissions;
     }
 
     record ServerInput(String name, String iconUrl) {}
     record CategoryInput(String name, Integer position) {}
-    record ChannelInput(String name, Long categoryId, Integer position, boolean privateChannel) {}
+    record ChannelInput(String name, Long categoryId, Integer position, Boolean privateChannel, String kind) {}
     record InviteInput(int hours) {}
     record RoleInput(String role) {}
 
@@ -272,7 +282,7 @@ class RoomsController {
                 JOIN users viewer ON viewer.id=me.user_id
                 """ + READ_POSITIONS + """
                 WHERE me.user_id=? AND NOT s.disabled AND NOT c.archived AND NOT viewer.banned
-                  AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN')) AND unread.id IS NOT NULL
+                  AND 'VIEW_CHANNEL'=ANY(trpg_channel_permissions(c.id,me.user_id)) AND unread.id IS NOT NULL
                 """, actor.id());
     }
 
@@ -293,17 +303,21 @@ class RoomsController {
         redis.touch(actor.id());
         server.put("categories", db.rows("SELECT id,name,position FROM categories WHERE server_id=? ORDER BY position,id", id));
         server.put("channels", db.rows("""
-                SELECT c.id,c.name,c.category_id,c.position,c.private_channel,reading.last_read_message_id,
-                  unread.id AS first_unread_id
+                SELECT c.id,c.name,c.category_id,c.position,c.private_channel,c.kind,reading.last_read_message_id,
+                  unread.id AS first_unread_id,array_to_string(access.grants, ',') AS permissions
                 FROM channels c
                 JOIN servers s ON s.id=c.server_id
                 JOIN members me ON me.server_id=s.id AND me.user_id=?
                 JOIN users viewer ON viewer.id=me.user_id
+                CROSS JOIN LATERAL (SELECT trpg_channel_permissions(c.id,me.user_id) AS grants) access
                 """ + READ_POSITIONS + """
                 WHERE c.server_id=? AND NOT s.disabled AND NOT c.archived AND NOT viewer.banned
-                  AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN'))
+                  AND 'VIEW_CHANNEL'=ANY(access.grants)
                 ORDER BY c.position,c.id
-                """, actor.id(), id));
+                """, actor.id(), id).stream().map(channel -> {
+                    channel.put("permissions", split(channel.get("permissions")));
+                    return channel;
+                }).toList());
         var members = db.rows("""
                 SELECT u.id,u.name,u.avatar_url,m.role FROM members m JOIN users u ON u.id=m.user_id
                 WHERE m.server_id=? AND NOT u.banned ORDER BY u.name,u.id
@@ -332,7 +346,7 @@ class RoomsController {
 
     @PostMapping("/servers/{id}/channels")
     Map<String, Object> channel(Accounts.Identity actor, @PathVariable long id, @RequestBody ChannelInput body) {
-        return rooms.createChannel(id, actor.id(), body.name(), body.categoryId(), body.privateChannel());
+        return rooms.createChannel(id, actor.id(), body.name(), body.categoryId(), Boolean.TRUE.equals(body.privateChannel()), body.kind());
     }
 
     @PatchMapping("/channels/{id}")
@@ -348,7 +362,7 @@ class RoomsController {
 
     @GetMapping("/servers/{id}/invites")
     List<Map<String, Object>> invites(Accounts.Identity actor, @PathVariable long id) {
-        rooms.manager(id, actor.id());
+        permissions.server(id, actor.id()).require(MANAGE_INVITES);
         return db.rows("SELECT code,expires_at FROM invites WHERE server_id=? AND expires_at>now() ORDER BY expires_at", id);
     }
 

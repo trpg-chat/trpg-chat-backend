@@ -8,6 +8,7 @@ import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 final class ApiException extends RuntimeException {
     final int status;
@@ -34,6 +35,11 @@ class ApiErrors {
             ServletRequestBindingException.class})
     ResponseEntity<Map<String, String>> badRequest() {
         return api(ApiException.invalid("请求格式有误"));
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    ResponseEntity<Map<String, String>> uploadTooLarge() {
+        return api(new ApiException(413, "单个文件最多 8 MiB"));
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
