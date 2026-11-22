@@ -117,7 +117,7 @@ class Rooms {
     @Transactional
     Map<String, Object> createChannel(long server, long actor, String name, Long category, boolean restricted, String kind) {
         String type = kind == null ? "TEXT" : kind;
-        if (!Set.of("TEXT", "TABLETOP").contains(type)) throw ApiException.invalid("无效的频道类型");
+        if (!Set.of("TEXT", "TABLETOP", "TICKET").contains(type)) throw ApiException.invalid("无效的频道类型");
         permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
         validateCategory(server, category);
         var channel = db.one("""
@@ -126,6 +126,9 @@ class Rooms {
                 WHERE server_id=? AND category_id IS NOT DISTINCT FROM CAST(? AS bigint) AND NOT archived
                 RETURNING
                 """ + CHANNEL, server, category, Input.required(name, 60, "频道名称"), restricted, type, server, category);
+        if ("TABLETOP".equals(type)) {
+            db.update("UPDATE campaign_sessions SET host_id=? WHERE channel_id=?", actor, channel.get("id"));
+        }
         changed(server);
         return withChannelGrants(channel, actor);
     }
@@ -137,6 +140,7 @@ class Rooms {
         boolean previousPrivacy = (boolean) room.get("privateChannel");
         boolean restricted = requestedPrivacy == null ? previousPrivacy : requestedPrivacy;
         if (restricted != previousPrivacy) {
+            if ("TABLETOP".equals(room.get("kind"))) throw ApiException.invalid("请在团务设置中修改观众权限");
             permissions.server(server, actor).require(MANAGE_ROLES);
         }
         validateCategory(server, category);

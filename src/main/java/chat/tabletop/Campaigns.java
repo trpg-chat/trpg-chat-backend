@@ -1,0 +1,293 @@
+package chat.tabletop;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+@Service
+class Campaigns {
+    private static final String SIDE_FIELDS = "m.id,m.channel_id,m.author_id,u.name AS author_name,u.avatar_url,m.body,m.created_at";
+    private final Database db;
+    private final Permissions permissions;
+    private final ApplicationEventPublisher events;
+
+    Campaigns(Database db, Permissions permissions, ApplicationEventPublisher events) {
+        this.db = db;
+        this.permissions = permissions;
+        this.events = events;
+    }
+
+    record State(Map<String,Object> host, List<Map<String,Object>> admins, boolean audienceAllowed,
+                 boolean started, String myRole, String myStatus, boolean canManage, boolean canAssignAdmins,
+                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements) {}
+
+    private Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
+        if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
+        var room = db.one("""
+                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,
+                  EXISTS(SELECT FROM campaign_admins a WHERE a.channel_id=c.id AND a.user_id=m.user_id) AS campaign_admin
+                FROM channels c JOIN servers s ON s.id=c.server_id
+                JOIN members m ON m.server_id=c.server_id AND m.user_id=?
+                JOIN users u ON u.id=m.user_id JOIN campaign_sessions cs ON cs.channel_id=c.id
+                WHERE c.id=? AND c.kind='TABLETOP' AND NOT c.archived AND NOT s.disabled AND NOT u.banned
+                """, actor, channel);
+        if (lock) {
+            // All role, membership, channel and session writes serialize on the server row.
+            permissions.lockServer((long) room.get("serverId"), actor);
+            return scope(channel, actor, false, requireView);
+        }
+        return room;
+    }
+
+    private boolean canAssign(Map<String,Object> scope, long actor) {
+        return "OWNER".equals(scope.get("role")) || Long.valueOf(actor).equals(scope.get("hostId"));
+    }
+
+    private boolean canManage(Map<String,Object> scope, long actor) {
+        return canAssign(scope, actor) || Boolean.TRUE.equals(scope.get("campaignAdmin"));
+    }
+
+    private Map<String,Object> manage(long channel, long actor) {
+        var scope = scope(channel, actor, true, true);
+        if (!canManage(scope, actor)) throw ApiException.forbidden();
+        return scope;
+    }
+
+    @Transactional(readOnly = true)
+    State state(long channel, long actor) {
+        return readState(channel, actor, scope(channel, actor, false, true));
+    }
+
+    private State readState(long channel, long actor, Map<String,Object> scope) {
+        boolean assign = canAssign(scope, actor);
+        boolean manage = canManage(scope, actor);
+        var participant = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
+        String status = participant.map(row -> (String) row.get("status")).orElse(null);
+        String role = Long.valueOf(actor).equals(scope.get("hostId")) ? "HOST"
+                : manage ? "ADMIN" : "PLAYER".equals(status) ? "PLAYER" : "AUDIENCE";
+        var host = db.find("SELECT id,name FROM users WHERE id=?", scope.get("hostId")).orElse(null);
+        var admins = db.rows("""
+                SELECT u.id,u.name FROM campaign_admins a JOIN users u ON u.id=a.user_id
+                WHERE a.channel_id=? AND NOT u.banned ORDER BY u.name,u.id
+                """, channel);
+        var participants = manage ? db.rows("""
+                SELECT u.id,u.name,p.status FROM campaign_participants p JOIN users u ON u.id=p.user_id
+                WHERE p.channel_id=? AND NOT u.banned ORDER BY p.status,u.name,u.id
+                """, channel) : List.<Map<String,Object>>of();
+        return new State(host, admins, (boolean) scope.get("audienceAllowed"), (boolean) scope.get("started"),
+                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel));
+    }
+
+    @Transactional
+    State update(long channel, long actor, JsonNode body) {
+        var scope = manage(channel, actor);
+        if (!body.isObject() || !body.has("hostId") && !body.has("adminIds")
+                && !body.has("audienceAllowed") && !body.has("started")) {
+            throw ApiException.invalid("请选择要更新的跑团设置");
+        }
+        if ((body.has("hostId") || body.has("adminIds")) && !canAssign(scope, actor)) throw ApiException.forbidden();
+        long server = (long) scope.get("serverId");
+        if (body.has("hostId")) {
+            long target = userId(body.get("hostId"));
+            member(server, target);
+            db.update("UPDATE campaign_sessions SET host_id=? WHERE channel_id=?", target, channel);
+        }
+        if (body.has("adminIds")) {
+            var ids = body.get("adminIds");
+            if (!ids.isArray() || ids.size() > 100) throw ApiException.invalid("请选择有效的跑团管理员");
+            var targets = new ArrayList<Long>();
+            for (var id : ids) {
+                long target = userId(id);
+                member(server, target);
+                if (!targets.contains(target)) targets.add(target);
+            }
+            db.update("DELETE FROM campaign_admins WHERE channel_id=?", channel);
+            for (long target : targets) db.update("INSERT INTO campaign_admins(channel_id,server_id,user_id) VALUES (?,?,?)", channel, server, target);
+        }
+        if (body.has("audienceAllowed")) {
+            boolean allowed = bool(body.get("audienceAllowed"));
+            db.update("UPDATE campaign_sessions SET audience_allowed=?,legacy_access=false WHERE channel_id=?", allowed, channel);
+            db.update("UPDATE channels SET private_channel=? WHERE id=?", !allowed, channel);
+        }
+        if (body.has("started")) db.update("UPDATE campaign_sessions SET started=? WHERE channel_id=?", bool(body.get("started")), channel);
+        changed(channel, server);
+        // A transferring host can lose access immediately; return the committed settings without reauthorizing.
+        return readState(channel, actor, scope(channel, actor, false, false));
+    }
+
+    @Transactional
+    State apply(long channel, long actor) {
+        var scope = scope(channel, actor, true, true);
+        if (canManage(scope, actor)) throw ApiException.invalid("主持人和管理员无需申请玩家");
+        var current = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
+        if (current.isPresent() && !"APPLIED".equals(current.get().get("status"))) throw ApiException.invalid("你已是玩家或已有待处理邀请");
+        db.update("""
+                INSERT INTO campaign_participants(channel_id,server_id,user_id,status) VALUES (?,?,?,'APPLIED')
+                ON CONFLICT (channel_id,user_id) DO NOTHING
+                """, channel, scope.get("serverId"), actor);
+        changed(channel, (long) scope.get("serverId"));
+        return readState(channel, actor, scope);
+    }
+
+    @Transactional
+    State player(long channel, long actor, long target, String action) {
+        var scope = manage(channel, actor);
+        long server = (long) scope.get("serverId");
+        member(server, target);
+        if (Long.valueOf(target).equals(scope.get("hostId")) || db.find("SELECT user_id FROM campaign_admins WHERE channel_id=? AND user_id=?", channel, target).isPresent()) {
+            throw ApiException.invalid("主持人和管理员无需设置为玩家");
+        }
+        if ("REMOVE".equals(action)) {
+            db.update("DELETE FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, target);
+        } else if ("APPROVE".equals(action)) {
+            if (db.update("UPDATE campaign_participants SET status='PLAYER' WHERE channel_id=? AND user_id=? AND status='APPLIED'", channel, target) == 0) {
+                throw ApiException.invalid("该成员没有待处理的玩家申请");
+            }
+        } else if ("INVITE".equals(action)) {
+            db.update("""
+                    INSERT INTO campaign_participants(channel_id,server_id,user_id,status) VALUES (?,?,?,'INVITED')
+                    ON CONFLICT (channel_id,user_id) DO UPDATE SET status='INVITED'
+                    WHERE campaign_participants.status<>'PLAYER'
+                    """, channel, server, target);
+        } else throw ApiException.invalid("无效的玩家操作");
+        changed(channel, server);
+        return readState(channel, actor, scope);
+    }
+
+    @Transactional
+    void respond(long channel, long actor, boolean accept) {
+        // Invitation holders must be able to respond before private-channel VIEW is granted.
+        var scope = scope(channel, actor, true, false);
+        int updated = accept
+                ? db.update("UPDATE campaign_participants SET status='PLAYER' WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor)
+                : db.update("DELETE FROM campaign_participants WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor);
+        if (updated == 0) throw ApiException.invalid("没有待处理的跑团邀请");
+        changed(channel, (long) scope.get("serverId"));
+    }
+
+    @Transactional(readOnly = true)
+    List<Map<String,Object>> invitations(long server, long actor) {
+        permissions.server(server, actor);
+        return db.rows("""
+                SELECT c.id AS channel_id,c.name AS channel_name FROM campaign_participants p
+                JOIN channels c ON c.id=p.channel_id JOIN users u ON u.id=p.user_id
+                WHERE p.server_id=? AND p.user_id=? AND p.status='INVITED' AND NOT c.archived AND NOT u.banned
+                ORDER BY c.id
+                """, server, actor);
+    }
+
+    @Transactional(readOnly = true)
+    List<Map<String,Object>> sideMessages(long channel, long actor, Long before) {
+        scope(channel, actor, false, true);
+        String query = "SELECT " + SIDE_FIELDS + " FROM campaign_side_messages m JOIN users u ON u.id=m.author_id WHERE m.channel_id=?";
+        var rows = before == null ? db.rows(query + " ORDER BY m.id DESC LIMIT 50", channel)
+                : db.rows(query + " AND m.id<? ORDER BY m.id DESC LIMIT 50", channel, before);
+        return rows.reversed();
+    }
+
+    @Transactional
+    Map<String,Object> sendSide(long channel, long actor, String body) {
+        var scope = scope(channel, actor, true, true);
+        var row = db.one("INSERT INTO campaign_side_messages(channel_id,author_id,body) VALUES (?,?,?) RETURNING id", channel, actor, Input.required(body, 4000, "场外消息"));
+        events.publishEvent(new Tabletop.Changed(channel));
+        return db.one("SELECT " + SIDE_FIELDS + " FROM campaign_side_messages m JOIN users u ON u.id=m.author_id WHERE m.id=?", row.get("id"));
+    }
+
+    private List<Map<String,Object>> notices(long channel) {
+        return db.rows("""
+                SELECT a.id,a.author_id,u.name AS author_name,a.body,a.created_at
+                FROM campaign_announcements a JOIN users u ON u.id=a.author_id
+                WHERE a.channel_id=? ORDER BY a.id DESC LIMIT 100
+                """, channel);
+    }
+
+    @Transactional(readOnly = true)
+    List<Map<String,Object>> announcements(long channel, long actor) {
+        scope(channel, actor, false, true);
+        return notices(channel);
+    }
+
+    @Transactional
+    Map<String,Object> announce(long channel, long actor, String body) {
+        var scope = manage(channel, actor);
+        long count = (long) db.one("SELECT count(*) AS count FROM campaign_announcements WHERE channel_id=?", channel).get("count");
+        if (count >= 100) throw ApiException.invalid("公告板最多保留 100 条公告，请先删除旧公告");
+        var notice = db.one("INSERT INTO campaign_announcements(channel_id,author_id,body) VALUES (?,?,?) RETURNING id", channel, actor, Input.required(body, 4000, "公告"));
+        events.publishEvent(new Tabletop.Changed(channel));
+        return db.one("SELECT a.id,a.author_id,u.name AS author_name,a.body,a.created_at FROM campaign_announcements a JOIN users u ON u.id=a.author_id WHERE a.id=?", notice.get("id"));
+    }
+
+    @Transactional
+    void deleteAnnouncement(long channel, long actor, long notice) {
+        var scope = manage(channel, actor);
+        db.update("DELETE FROM campaign_announcements WHERE channel_id=? AND id=?", channel, notice);
+        events.publishEvent(new Tabletop.Changed(channel));
+    }
+
+    private void changed(long channel, long server) {
+        events.publishEvent(new Rooms.AccessChanged(server));
+        events.publishEvent(new Tabletop.Changed(channel));
+    }
+
+    private void member(long server, long user) {
+        db.one("SELECT m.user_id FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=? AND m.user_id=? AND NOT u.banned", server, user);
+    }
+
+    private static long userId(JsonNode value) {
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() <= 0) throw ApiException.invalid("请选择有效的成员");
+        return value.longValue();
+    }
+
+    private static boolean bool(JsonNode value) {
+        if (!value.isBoolean()) throw ApiException.invalid("设置值须为布尔值");
+        return value.booleanValue();
+    }
+}
+
+@RestController
+@RequestMapping("/api")
+class CampaignsController {
+    private final Campaigns campaigns;
+    private final RedisState redis;
+    CampaignsController(Campaigns campaigns, RedisState redis) { this.campaigns = campaigns; this.redis = redis; }
+    record PlayerInput(String action) {}
+    record ResponseInput(Boolean accept) {}
+    record BodyInput(String body) {}
+
+    @GetMapping("/channels/{channel}/campaign")
+    Campaigns.State state(Accounts.Identity actor, @PathVariable long channel) { return campaigns.state(channel, actor.id()); }
+    @PatchMapping("/channels/{channel}/campaign")
+    Campaigns.State update(Accounts.Identity actor, @PathVariable long channel, @RequestBody JsonNode body) { return campaigns.update(channel, actor.id(), body); }
+    @PostMapping("/channels/{channel}/campaign/applications")
+    Campaigns.State apply(Accounts.Identity actor, @PathVariable long channel) { return campaigns.apply(channel, actor.id()); }
+    @PutMapping("/channels/{channel}/campaign/players/{user}")
+    Campaigns.State player(Accounts.Identity actor, @PathVariable long channel, @PathVariable long user, @RequestBody PlayerInput body) { return campaigns.player(channel, actor.id(), user, body.action()); }
+    @RequestMapping(value="/channels/{channel}/campaign/invitations/respond", method={RequestMethod.POST,RequestMethod.PUT})
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void respond(Accounts.Identity actor, @PathVariable long channel, @RequestBody ResponseInput body) {
+        if (body.accept() == null) throw ApiException.invalid("请选择接受或拒绝邀请");
+        campaigns.respond(channel, actor.id(), body.accept());
+    }
+    @GetMapping("/servers/{server}/campaign-invitations")
+    List<Map<String,Object>> invitations(Accounts.Identity actor, @PathVariable long server) { return campaigns.invitations(server, actor.id()); }
+    @GetMapping("/channels/{channel}/campaign/side-messages")
+    List<Map<String,Object>> side(Accounts.Identity actor, @PathVariable long channel, @RequestParam(required=false) Long before) { return campaigns.sideMessages(channel, actor.id(), before); }
+    @PostMapping("/channels/{channel}/campaign/side-messages")
+    Map<String,Object> side(Accounts.Identity actor, @PathVariable long channel, @RequestBody BodyInput body) {
+        redis.limit("campaign-side", Long.toString(actor.id()), 60, 60);
+        return campaigns.sendSide(channel, actor.id(), body.body());
+    }
+    @GetMapping("/channels/{channel}/campaign/announcements")
+    List<Map<String,Object>> announcements(Accounts.Identity actor, @PathVariable long channel) { return campaigns.announcements(channel, actor.id()); }
+    @PostMapping("/channels/{channel}/campaign/announcements")
+    Map<String,Object> announce(Accounts.Identity actor, @PathVariable long channel, @RequestBody BodyInput body) { return campaigns.announce(channel, actor.id(), body.body()); }
+    @DeleteMapping("/channels/{channel}/campaign/announcements/{notice}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deleteAnnouncement(Accounts.Identity actor, @PathVariable long channel, @PathVariable long notice) { campaigns.deleteAnnouncement(channel, actor.id(), notice); }
+}
