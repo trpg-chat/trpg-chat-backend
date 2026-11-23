@@ -3,6 +3,7 @@ package chat.tabletop;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -15,11 +16,15 @@ class Announcements {
     private static final Pattern VERSION = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}");
     private final Database db;
     private final AuditLog audit;
+    private final ApplicationEventPublisher events;
 
-    Announcements(Database db, AuditLog audit) {
+    Announcements(Database db, AuditLog audit, ApplicationEventPublisher events) {
         this.db = db;
         this.audit = audit;
+        this.events = events;
     }
+
+    record Changed() {}
 
     record Draft(String title, String body, Integer durationHours, String releaseVersion) {}
 
@@ -62,6 +67,7 @@ class Announcements {
                 """ + FIELDS, actor.id(), title,
                 Input.required(draft.body(), 2000, "公告正文"), releaseVersion(draft.releaseVersion()), hours);
         audit.record(actor.id(), "PUBLISH_ANNOUNCEMENT", "ANNOUNCEMENT", (long) announcement.get("id"), title, "");
+        events.publishEvent(new Changed());
         return announcement;
     }
 
@@ -73,8 +79,10 @@ class Announcements {
         db.find("""
                 UPDATE platform_announcements SET withdrawn_at=now()
                 WHERE id=? AND withdrawn_at IS NULL RETURNING title
-                """, id).ifPresent(announcement -> audit.record(
-                actor.id(), "WITHDRAW_ANNOUNCEMENT", "ANNOUNCEMENT", id, (String) announcement.get("title"), ""));
+                """, id).ifPresent(announcement -> {
+            audit.record(actor.id(), "WITHDRAW_ANNOUNCEMENT", "ANNOUNCEMENT", id, (String) announcement.get("title"), "");
+            events.publishEvent(new Changed());
+        });
     }
 
     private static String releaseVersion(String value) {
