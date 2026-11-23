@@ -29,8 +29,23 @@ class RoleSettings {
     record MemberAssignment(long userId, List<Long> roleIds, boolean manageable, boolean removable) {}
     record ServerRoles(List<Role> roles, List<MemberAssignment> assignments) {}
     record OverrideInput(long roleId, List<String> allow, List<String> deny) {}
-    record ChannelOverrides(List<OverrideInput> overrides, List<OverrideInput> expectedPrevious) {}
-    record ChannelRoles(List<Role> roles, List<OverrideInput> overrides) {}
+    record OverrideUpdate(List<OverrideInput> overrides, List<OverrideInput> expectedPrevious) {}
+    record ScopeRoles(List<Role> roles, List<OverrideInput> overrides, List<String> editablePermissions) {}
+
+    enum Scope {
+        CHANNEL("channel_role_overrides", "channel_id", "频道"),
+        CATEGORY("category_role_overrides", "category_id", "分类");
+
+        private final String table;
+        private final String idColumn;
+        private final String label;
+
+        Scope(String table, String idColumn, String label) {
+            this.table = table;
+            this.idColumn = idColumn;
+            this.label = label;
+        }
+    }
 
     private final Database db;
     private final Permissions permissions;
@@ -134,27 +149,49 @@ class RoleSettings {
     }
 
     @Transactional(readOnly = true)
-    ChannelRoles channel(long channel, long user) {
-        var room = permissions.requireChannel(channel, user, VIEW_CHANNEL);
-        var actor = permissions.server((long) room.get("serverId"), user);
+    ScopeRoles scopeRoles(Scope scope, long id, long user) {
+        var actor = scopeActor(scope, id, user, false);
+        return scopeRoles(scope, id, actor, scopeGrants(scope, id, actor));
+    }
+
+    private Authority scopeActor(Scope scope, long id, long user, boolean lock) {
+        Authority actor;
+        if (scope == Scope.CATEGORY) {
+            long server = (long) db.one("SELECT server_id FROM categories WHERE id=?", id).get("serverId");
+            actor = lock ? permissions.lockServer(server, user) : permissions.server(server, user);
+            if (lock) db.one("SELECT id FROM categories WHERE id=? AND server_id=?", id, server);
+        } else {
+            var channel = lock ? permissions.lockChannel(id, user, VIEW_CHANNEL)
+                    : permissions.requireChannel(id, user, VIEW_CHANNEL);
+            actor = permissions.server((long) channel.get("serverId"), user);
+        }
         actor.require(MANAGE_ROLES);
-        return new ChannelRoles(roles(actor), overrides(channel));
+        return actor;
+    }
+
+    private List<String> scopeGrants(Scope scope, long id, Authority actor) {
+        if (scope == Scope.CATEGORY) return permissions.categoryGrants(actor, id);
+        if (actor.owner()) return CHANNEL_PERMISSIONS.stream().sorted().toList();
+        return split(db.one("SELECT array_to_string(trpg_channel_permissions(?,?), ',') AS grants",
+                id, actor.user()).get("grants"));
+    }
+
+    private ScopeRoles scopeRoles(Scope scope, long id, Authority actor, List<String> grants) {
+        return new ScopeRoles(roles(actor), overrides(scope, id), grants);
     }
 
     @Transactional
-    ChannelRoles setOverrides(long channel, long user, ChannelOverrides input) {
-        var room = permissions.lockChannel(channel, user, VIEW_CHANNEL);
-        long server = (long) room.get("serverId");
-        var actor = permissions.server(server, user);
-        actor.require(MANAGE_ROLES);
+    ScopeRoles setOverrides(Scope scope, long scopeId, long user, OverrideUpdate input) {
+        var actor = scopeActor(scope, scopeId, user, true);
+        var grants = scopeGrants(scope, scopeId, actor);
         if (input.overrides() == null) {
             throw ApiException.invalid("角色覆盖规则无效");
         }
         var roles = byId(actor);
-        var current = overrides(channel).stream().collect(Collectors.toMap(OverrideInput::roleId, Function.identity()));
+        var current = overrides(scope, scopeId).stream().collect(Collectors.toMap(OverrideInput::roleId, Function.identity()));
         if (input.expectedPrevious() != null) {
             var expected = parseOverrides(input.expectedPrevious());
-            if (!current.equals(expected)) throw new ApiException(409, "频道权限已更新，请刷新后重试");
+            if (!current.equals(expected)) throw new ApiException(409, scope.label + "权限已更新，请刷新后重试");
         }
         var requested = parseOverrides(input.overrides());
         for (long id : requested.keySet()) {
@@ -167,23 +204,24 @@ class RoleSettings {
             var previous = current.get(id);
             var next = requested.get(id);
             if (Objects.equals(previous, next)) continue;
-            if (!roles.get(id).overridable() || !canChangeOverride(actor, room, previous, next)) {
+            if (!roles.get(id).overridable() || !canChangeOverride(grants, previous, next)) {
                 throw ApiException.forbidden();
             }
             if (next == null) {
-                db.update("DELETE FROM channel_role_overrides WHERE channel_id=? AND role_id=?", channel, id);
+                db.update("DELETE FROM " + scope.table + " WHERE " + scope.idColumn + "=? AND role_id=?", scopeId, id);
             } else {
                 db.update("""
-                        INSERT INTO channel_role_overrides(channel_id,server_id,role_id,allow_permissions,deny_permissions)
+                        INSERT INTO %s(%s,server_id,role_id,allow_permissions,deny_permissions)
                         VALUES (?,?,?,string_to_array(?, ','),string_to_array(?, ','))
-                        ON CONFLICT (channel_id,role_id) DO UPDATE SET
+                        ON CONFLICT (%s,role_id) DO UPDATE SET
                           allow_permissions=EXCLUDED.allow_permissions,deny_permissions=EXCLUDED.deny_permissions
-                        """, channel, server, id, String.join(",", next.allow()), String.join(",", next.deny()));
+                        """.formatted(scope.table, scope.idColumn, scope.idColumn),
+                        scopeId, actor.server(), id, String.join(",", next.allow()), String.join(",", next.deny()));
             }
             updated = true;
         }
-        if (updated) changed(server);
-        return new ChannelRoles(roles(actor), overrides(channel));
+        if (updated) changed(actor.server());
+        return scopeRoles(scope, scopeId, actor, updated ? scopeGrants(scope, scopeId, actor) : grants);
     }
 
     private Map<Long, OverrideInput> parseOverrides(List<OverrideInput> entries) {
@@ -202,24 +240,21 @@ class RoleSettings {
         return parsed;
     }
 
-    private boolean canChangeOverride(Authority actor, Map<String, Object> channel,
-                                      OverrideInput previous, OverrideInput next) {
-        if (actor.owner()) return true;
+    private boolean canChangeOverride(List<String> grants, OverrideInput previous, OverrideInput next) {
         var currentAllow = previous == null ? List.of() : previous.allow();
         var currentDeny = previous == null ? List.of() : previous.deny();
         var nextAllow = next == null ? List.of() : next.allow();
         var nextDeny = next == null ? List.of() : next.deny();
-        return channel.get("permissions") instanceof List<?> grants
-                && CHANNEL_PERMISSIONS.stream().filter(grant -> currentAllow.contains(grant) != nextAllow.contains(grant)
-                        || currentDeny.contains(grant) != nextDeny.contains(grant)).allMatch(grants::contains);
+        return CHANNEL_PERMISSIONS.stream().filter(grant -> currentAllow.contains(grant) != nextAllow.contains(grant)
+                || currentDeny.contains(grant) != nextDeny.contains(grant)).allMatch(grants::contains);
     }
 
-    private List<OverrideInput> overrides(long channel) {
+    private List<OverrideInput> overrides(Scope scope, long id) {
         return db.rows("""
                 SELECT role_id,array_to_string(allow_permissions, ',') AS allow,
                        array_to_string(deny_permissions, ',') AS deny
-                FROM channel_role_overrides WHERE channel_id=? ORDER BY role_id
-                """, channel).stream().map(row -> new OverrideInput((long) row.get("roleId"),
+                FROM %s WHERE %s=? ORDER BY role_id
+                """.formatted(scope.table, scope.idColumn), id).stream().map(row -> new OverrideInput((long) row.get("roleId"),
                 split(row.get("allow")), split(row.get("deny")))).toList();
     }
 
@@ -304,13 +339,24 @@ class RoleSettingsController {
     }
 
     @GetMapping("/channels/{id}/permissions")
-    RoleSettings.ChannelRoles channel(@PathVariable long id, Accounts.Identity actor) {
-        return settings.channel(id, actor.id());
+    RoleSettings.ScopeRoles channel(@PathVariable long id, Accounts.Identity actor) {
+        return settings.scopeRoles(RoleSettings.Scope.CHANNEL, id, actor.id());
     }
 
     @PutMapping("/channels/{id}/permissions")
-    RoleSettings.ChannelRoles overrides(@PathVariable long id, Accounts.Identity actor,
-                                        @RequestBody RoleSettings.ChannelOverrides input) {
-        return settings.setOverrides(id, actor.id(), input);
+    RoleSettings.ScopeRoles overrides(@PathVariable long id, Accounts.Identity actor,
+                                      @RequestBody RoleSettings.OverrideUpdate input) {
+        return settings.setOverrides(RoleSettings.Scope.CHANNEL, id, actor.id(), input);
+    }
+
+    @GetMapping("/categories/{id}/permissions")
+    RoleSettings.ScopeRoles category(@PathVariable long id, Accounts.Identity actor) {
+        return settings.scopeRoles(RoleSettings.Scope.CATEGORY, id, actor.id());
+    }
+
+    @PutMapping("/categories/{id}/permissions")
+    RoleSettings.ScopeRoles categoryOverrides(@PathVariable long id, Accounts.Identity actor,
+                                              @RequestBody RoleSettings.OverrideUpdate input) {
+        return settings.setOverrides(RoleSettings.Scope.CATEGORY, id, actor.id(), input);
     }
 }

@@ -4,8 +4,10 @@ import static chat.tabletop.Permissions.*;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -120,7 +122,9 @@ class Rooms {
     @Transactional
     void removeCategory(long id, long actor) {
         long server = categoryServer(id);
-        permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
+        var authority = permissions.lockServer(server, actor);
+        authority.require(MANAGE_CHANNELS);
+        permissions.requireCategoryTransition(authority, id, authority.grants());
         db.update("""
                 WITH moved AS (
                   SELECT id, row_number() OVER (ORDER BY position,id) AS n FROM channels WHERE category_id=?
@@ -167,11 +171,20 @@ class Rooms {
         long server = (long) room.get("serverId");
         boolean previousPrivacy = (boolean) room.get("privateChannel");
         boolean restricted = requestedPrivacy == null ? previousPrivacy : requestedPrivacy;
+        Long previousCategory = (Long) room.get("categoryId");
+        boolean moved = !Objects.equals(previousCategory, category);
         if (restricted != previousPrivacy) {
             if ("TABLETOP".equals(room.get("kind"))) throw ApiException.invalid("请在团务设置中修改观众权限");
             permissions.server(server, actor).require(MANAGE_ROLES);
         }
         validateCategory(server, category);
+        if (moved || restricted != previousPrivacy) {
+            var authority = permissions.server(server, actor);
+            var channelGrants = split(db.one("SELECT array_to_string(trpg_channel_role_permissions(?,?), ',') AS grants",
+                    id, actor).get("grants"));
+            permissions.requireCategoryTransition(authority, previousCategory, channelGrants);
+            if (moved) permissions.requireCategoryTransition(authority, category, channelGrants);
+        }
         db.one("""
                 UPDATE channels SET name=?,private_channel=?,
                   position=CASE WHEN category_id IS DISTINCT FROM CAST(? AS bigint) THEN
@@ -352,8 +365,7 @@ class RoomsController {
     Map<String, Object> details(Accounts.Identity actor, @PathVariable long id) {
         var server = rooms.membership(id, actor.id());
         redis.touch(actor.id());
-        server.put("categories", db.rows("SELECT id,name,position FROM categories WHERE server_id=? ORDER BY position,id", id));
-        server.put("channels", db.rows("""
+        var channels = db.rows("""
                 SELECT c.id,c.name,c.category_id,c.position,c.private_channel,c.kind,reading.last_read_message_id,
                   unread.id AS first_unread_id,array_to_string(access.grants, ',') AS permissions
                 FROM channels c
@@ -368,7 +380,27 @@ class RoomsController {
                 """, actor.id(), id).stream().map(channel -> {
                     channel.put("permissions", split(channel.get("permissions")));
                     return channel;
-                }).toList());
+                }).toList();
+        server.put("channels", channels);
+        var grants = (List<?>) server.get("permissions");
+        boolean managesCategories = grants.contains(MANAGE_ROLES) || grants.contains(MANAGE_CHANNELS);
+        var visibleCategories = channels.stream().map(channel -> channel.get("categoryId"))
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+        var categories = db.rows("""
+                SELECT g.id,g.name,g.position,EXISTS (
+                    SELECT FROM category_role_overrides o JOIN server_roles r ON r.id=o.role_id
+                    JOIN members m ON m.server_id=r.server_id AND m.user_id=?
+                    WHERE o.category_id=g.id AND m.role<>'OWNER' AND 'VIEW_CHANNEL'=ANY(o.deny_permissions)
+                      AND (r.builtin_key=m.role OR EXISTS (
+                          SELECT FROM member_roles a WHERE a.role_id=r.id AND a.user_id=m.user_id
+                      ))
+                ) AS view_denied
+                FROM categories g WHERE g.server_id=? ORDER BY g.position,g.id
+                """, actor.id(), id).stream().filter(category -> {
+                    var denied = Boolean.TRUE.equals(category.remove("viewDenied"));
+                    return managesCategories || !denied || visibleCategories.contains(category.get("id"));
+                }).toList();
+        server.put("categories", categories);
         var members = db.rows("""
                 SELECT u.id,u.name,u.avatar_url,m.role FROM members m JOIN users u ON u.id=m.user_id
                 WHERE m.server_id=? AND NOT u.banned ORDER BY u.name,u.id

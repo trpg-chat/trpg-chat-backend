@@ -86,6 +86,31 @@ class Permissions {
         return requireChannel(channel, user, permission);
     }
 
+    List<String> categoryGrants(Authority actor, long category) {
+        if (actor.owner()) return CHANNEL_PERMISSIONS.stream().sorted().toList();
+        return split(db.one("SELECT array_to_string(trpg_category_delegable_permissions(?,?), ',') AS grants",
+                category, actor.user()).get("grants"));
+    }
+
+    void requireCategoryTransition(Authority actor, Long category, List<String> channelGrants) {
+        if (category == null || actor.owner()) return;
+        var rules = db.rows("""
+                SELECT r.id,r.builtin_key,array_to_string(o.allow_permissions || o.deny_permissions, ',') AS grants
+                FROM category_role_overrides o JOIN server_roles r ON r.id=o.role_id WHERE o.category_id=?
+                """, category);
+        if (rules.isEmpty()) return;
+        actor.require(MANAGE_ROLES);
+        var managed = manageableRoles(actor);
+        var categoryGrants = categoryGrants(actor, category);
+        for (var rule : rules) {
+            var grants = split(rule.get("grants"));
+            if ((!"MEMBER".equals(rule.get("builtinKey")) && !managed.contains((long) rule.get("id")))
+                    || !categoryGrants.containsAll(grants) || !channelGrants.containsAll(grants)) {
+                throw ApiException.forbidden();
+            }
+        }
+    }
+
     static List<String> split(Object grants) {
         return grants instanceof String value && !value.isEmpty() ? Arrays.asList(value.split(",")) : List.of();
     }
@@ -124,9 +149,13 @@ class Permissions {
                          WHERE o.role_id=r.id AND NOT c.archived
                            AND (NOT ('VIEW_CHANNEL'=ANY(scope.grants))
                              OR NOT ((o.allow_permissions || o.deny_permissions) <@ scope.grants))
+                       ) AND NOT EXISTS (
+                         SELECT FROM category_role_overrides o WHERE o.role_id=r.id
+                           AND NOT ((o.allow_permissions || o.deny_permissions)
+                                    <@ trpg_category_delegable_permissions(o.category_id,?))
                        ))) AS controllable
                 FROM server_roles r WHERE r.server_id=? AND r.builtin_key IS NULL
-                """, actor.owner(), actor.user(), actor.server()).stream()
+                """, actor.owner(), actor.user(), actor.user(), actor.server()).stream()
                 .filter(role -> Boolean.TRUE.equals(role.get("controllable")) && canDelegate(actor, split(role.get("grants"))))
                 .map(role -> (long) role.get("id")).collect(Collectors.toUnmodifiableSet());
     }
