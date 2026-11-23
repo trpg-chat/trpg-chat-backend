@@ -5,11 +5,15 @@ import static chat.tabletop.Permissions.*;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 
 @Service
 class Rooms {
@@ -49,22 +53,46 @@ class Rooms {
     }
 
     @Transactional
-    Map<String, Object> create(long actor, String name, String icon) {
+    Map<String, Object> create(long actor, String name, String url, MultipartFile file) {
         db.one("SELECT id FROM users WHERE id=? AND NOT banned FOR SHARE", actor);
         long id = (long) db.one("INSERT INTO servers(name,icon_url,owner_id) VALUES (?,?,?) RETURNING id",
-                Input.required(name, 60, "服务器名称"), Input.imageUrl(icon), actor).get("id");
+                Input.required(name, 60, "服务器名称"), Input.imageUrl(url), actor).get("id");
+        if (file != null) writeIcon(id, null, file);
         db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'OWNER')", id, actor);
         db.update("INSERT INTO channels(server_id,name,position) VALUES (?, '大厅', 0)", id);
         return membership(id, actor);
     }
 
     @Transactional
-    Map<String, Object> edit(long server, long actor, String name, String icon) {
+    Map<String, Object> edit(long server, long actor, String name, String url, boolean keepIcon, MultipartFile file) {
         permissions.lockServer(server, actor).require(MANAGE_SERVER);
-        db.update("UPDATE servers SET name=?,icon_url=? WHERE id=?",
-                Input.required(name, 60, "服务器名称"), Input.imageUrl(icon), server);
+        db.update("UPDATE servers SET name=? WHERE id=?", Input.required(name, 60, "服务器名称"), server);
+        if (!keepIcon) writeIcon(server, url, file);
         changed(server);
         return membership(server, actor);
+    }
+
+    private void writeIcon(long server, String url, MultipartFile file) {
+        ServerIcon icon = file == null ? null : ServerIcon.compress(file);
+        db.update("UPDATE servers SET icon_url=?,icon_content_type=?,icon_contents=? WHERE id=?",
+                icon == null ? Input.imageUrl(url) : iconPath(server, UUID.randomUUID()),
+                icon == null ? null : icon.contentType(), icon == null ? null : icon.contents(), server);
+    }
+
+    ResponseEntity<byte[]> icon(long server, long actor, UUID version) {
+        var row = db.one("""
+                SELECT s.icon_content_type,s.icon_contents FROM servers s
+                JOIN members m ON m.server_id=s.id
+                WHERE s.id=? AND m.user_id=? AND NOT s.disabled AND s.icon_url=? AND s.icon_contents IS NOT NULL
+                """, server, actor, iconPath(server, version));
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType((String) row.get("iconContentType")))
+                .header("X-Content-Type-Options", "nosniff")
+                .body((byte[]) row.get("iconContents"));
+    }
+
+    private static String iconPath(long server, UUID version) {
+        return "/api/servers/" + server + "/icon/" + version;
     }
 
     @Transactional
@@ -263,7 +291,7 @@ class RoomsController {
         this.permissions = permissions;
     }
 
-    record ServerInput(String name, String iconUrl) {}
+    record ServerInput(String name, String iconUrl, boolean keepIcon) {}
     record CategoryInput(String name, Integer position) {}
     record ChannelInput(String name, Long categoryId, Integer position, Boolean privateChannel, String kind) {}
     record InviteInput(int hours) {}
@@ -290,15 +318,34 @@ class RoomsController {
                 """, actor.id());
     }
 
-    @PostMapping("/servers")
+    @PostMapping(path = "/servers", consumes = MediaType.APPLICATION_JSON_VALUE)
     Map<String, Object> create(Accounts.Identity actor, @RequestBody ServerInput body) {
         redis.limit("server-create", Long.toString(actor.id()), 20, 3600);
-        return rooms.create(actor.id(), body.name(), body.iconUrl());
+        return rooms.create(actor.id(), body.name(), body.iconUrl(), null);
     }
 
-    @PatchMapping("/servers/{id}")
+    @PostMapping(path = "/servers", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    Map<String, Object> createWithIcon(Accounts.Identity actor, @RequestPart("name") String name,
+                                       @RequestPart("icon") MultipartFile icon) {
+        redis.limit("server-create", Long.toString(actor.id()), 20, 3600);
+        return rooms.create(actor.id(), name, null, icon);
+    }
+
+    @PatchMapping(path = "/servers/{id}", consumes = MediaType.APPLICATION_JSON_VALUE)
     Map<String, Object> edit(Accounts.Identity actor, @PathVariable long id, @RequestBody ServerInput body) {
-        return rooms.edit(id, actor.id(), body.name(), body.iconUrl());
+        return rooms.edit(id, actor.id(), body.name(), body.iconUrl(), body.keepIcon(), null);
+    }
+
+    @PatchMapping(path = "/servers/{id}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    Map<String, Object> editWithIcon(Accounts.Identity actor, @PathVariable long id, @RequestPart("name") String name,
+                                     @RequestPart("icon") MultipartFile icon) {
+        redis.limit("server-icon-upload", Long.toString(actor.id()), 12, 60);
+        return rooms.edit(id, actor.id(), name, null, false, icon);
+    }
+
+    @GetMapping("/servers/{id}/icon/{version}")
+    ResponseEntity<byte[]> icon(Accounts.Identity actor, @PathVariable long id, @PathVariable UUID version) {
+        return rooms.icon(id, actor.id(), version);
     }
 
     @GetMapping("/servers/{id}")
