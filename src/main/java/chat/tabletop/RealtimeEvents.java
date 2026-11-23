@@ -53,6 +53,11 @@ class RealtimeEvents {
         }
     }
 
+    @TransactionalEventListener
+    void placementChanged(RealtimePlacement.Changed event) {
+        publish(Map.of("type", "realtime-placement", "serverId", event.serverId()));
+    }
+
     private void publish(Map<String, Object> event) {
         try {
             redis.convertAndSend(TOPIC.getTopic(), json.writeValueAsString(event));
