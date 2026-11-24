@@ -25,9 +25,9 @@ class Campaigns {
 
     record State(Map<String,Object> host, List<Map<String,Object>> admins, boolean audienceAllowed,
                  boolean started, String myRole, String myStatus, boolean canManage, boolean canAssignAdmins,
-                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements) {}
+                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements, boolean playSessionsEnabled) {}
 
-    private Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
+    Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
         if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
         var room = db.one("""
                 SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,
@@ -49,7 +49,7 @@ class Campaigns {
         return "OWNER".equals(scope.get("role")) || Long.valueOf(actor).equals(scope.get("hostId"));
     }
 
-    private boolean canManage(Map<String,Object> scope, long actor) {
+    boolean canManage(Map<String,Object> scope, long actor) {
         return canAssign(scope, actor) || Boolean.TRUE.equals(scope.get("campaignAdmin"));
     }
 
@@ -81,7 +81,7 @@ class Campaigns {
                 WHERE p.channel_id=? AND NOT u.banned ORDER BY p.status,u.name,u.id
                 """, channel) : List.<Map<String,Object>>of();
         return new State(host, admins, (boolean) scope.get("audienceAllowed"), (boolean) scope.get("started"),
-                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel));
+                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true);
     }
 
     @Transactional

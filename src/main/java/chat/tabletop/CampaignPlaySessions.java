@@ -1,0 +1,143 @@
+package chat.tabletop;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+@Service
+class CampaignPlaySessions {
+    private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "conditions");
+    private static final Set<String> DND = Set.of("hitPoints", "temporaryHitPoints", "remainingHitDice", "heroicInspiration", "deathSaveSuccesses", "deathSaveFailures", "exhaustion", "conditions", "pactSlotsRemaining", "spellSlots1Remaining", "spellSlots2Remaining", "spellSlots3Remaining", "spellSlots4Remaining", "spellSlots5Remaining", "spellSlots6Remaining", "spellSlots7Remaining", "spellSlots8Remaining", "spellSlots9Remaining");
+    private static final String SESSION = "id,started_at,ended_at";
+    private static final String CHARACTER = "p.character_id,c.name,c.system_key AS system,p.revision,p.state_values::text AS values";
+    private final Database db;
+    private final Campaigns campaigns;
+    private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
+
+    CampaignPlaySessions(Database db, Campaigns campaigns, ObjectMapper json, ApplicationEventPublisher events) {
+        this.db=db; this.campaigns=campaigns; this.json=json; this.events=events;
+    }
+
+    private Map<String,Object> scope(long channel, long actor, boolean lock, boolean manager) {
+        var scope = campaigns.scope(channel, actor, lock, true);
+        if (!campaigns.canManage(scope, actor) && (manager || db.find("SELECT user_id FROM campaign_participants WHERE channel_id=? AND user_id=? AND status='PLAYER'", channel, actor).isEmpty())) {
+            throw ApiException.forbidden();
+        }
+        return scope;
+    }
+
+    @Transactional(readOnly=true)
+    List<Map<String,Object>> list(long channel, long actor) {
+        scope(channel, actor, false, false);
+        return db.rows("SELECT " + SESSION + " FROM campaign_play_sessions WHERE channel_id=? ORDER BY id DESC", channel);
+    }
+
+    @Transactional
+    Map<String,Object> start(long channel, long actor) {
+        var scope = scope(channel, actor, true, true);
+        // Returning the open session also makes retries safe while the campaign is paused.
+        var active = db.find("SELECT " + SESSION + " FROM campaign_play_sessions WHERE channel_id=? AND ended_at IS NULL", channel);
+        if (active.isPresent()) return active.get();
+        if (!Boolean.TRUE.equals(scope.get("started"))) throw ApiException.invalid("请先开始跑团再创建场次");
+        var result = db.one("INSERT INTO campaign_play_sessions(channel_id) VALUES (?) RETURNING " + SESSION, channel);
+        events.publishEvent(new Tabletop.Changed(channel));
+        return result;
+    }
+
+    @Transactional
+    Map<String,Object> close(long channel, long actor, long session) {
+        scope(channel, actor, true, true);
+        db.one("SELECT id FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        if (db.update("UPDATE campaign_play_sessions SET ended_at=clock_timestamp() WHERE channel_id=? AND id=? AND ended_at IS NULL", channel, session)>0) {
+            events.publishEvent(new Tabletop.Changed(channel));
+        }
+        return db.one("SELECT " + SESSION + " FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+    }
+
+    @Transactional(readOnly=true)
+    List<Map<String,Object>> characters(long channel, long actor, long session) {
+        scope(channel, actor, false, false);
+        db.one("SELECT id FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        return db.rows("SELECT " + CHARACTER + " FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id WHERE p.channel_id=? AND p.session_id=? AND p.owner_id=? ORDER BY p.character_id", channel, session, actor).stream().map(this::decode).toList();
+    }
+
+    @Transactional
+    Map<String,Object> save(long channel, long actor, long session, long character, JsonNode input) {
+        scope(channel, actor, true, false);
+        var run = db.one("SELECT ended_at FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        if (run.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能修改人物状态");
+        var card = db.one("SELECT system_key AS system FROM character_sheets WHERE id=? AND owner_id=?", character, actor);
+        String system = (String) card.get("system");
+        if (!"COC7".equals(system) && !"DND2024".equals(system)) throw ApiException.invalid("场次仅支持 COC7 和 DND2024 人物卡");
+        if (!input.isObject() || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToInt() || input.path("revision").intValue()<0) throw ApiException.invalid("请提供有效的状态版本");
+        int revision=input.path("revision").intValue();
+        String values;
+        try { values=json.writeValueAsString(validateValues(system, input.get("values"))); }
+        catch (JsonProcessingException error) { throw new IllegalStateException(error); }
+        int changed;
+        if (revision==0) {
+            changed=db.update("INSERT INTO campaign_play_characters(session_id,channel_id,character_id,owner_id,state_values) VALUES (?,?,?,?,?::jsonb) ON CONFLICT (session_id,character_id) DO NOTHING", session, channel, character, actor, values);
+        } else {
+            changed=db.update("UPDATE campaign_play_characters SET state_values=?::jsonb,revision=revision+1 WHERE session_id=? AND channel_id=? AND character_id=? AND owner_id=? AND revision=?", values, session, channel, character, actor, revision);
+        }
+        if (changed==0) throw new ApiException(409,"人物状态已更新，请刷新后重试");
+        return decode(db.one("SELECT " + CHARACTER + " FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id WHERE p.session_id=? AND p.channel_id=? AND p.character_id=? AND p.owner_id=?", session, channel, character, actor));
+    }
+
+    static Set<String> runtimeKeys(String system) {
+        return "COC7".equals(system) ? COC : "DND2024".equals(system) ? DND : Set.of();
+    }
+
+    static Map<String,String> validateValues(String system, JsonNode input) {
+        if (input==null || !input.isObject()) throw ApiException.invalid("请提供场次人物状态");
+        var values=PersonalCharacters.validateData(input);
+        for (var field: values.entrySet()) {
+            String key=field.getKey();
+            String value=field.getValue().trim();
+            if (!runtimeKeys(system).contains(key)) throw ApiException.invalid("无效的场次状态字段："+key);
+            if (key.equals("conditions") || key.equals("remainingHitDice")) continue;
+            if (key.equals("heroicInspiration")) {
+                if (!value.equals("yes") && !value.equals("no")) throw ApiException.invalid("英雄激励须为 yes 或 no");
+                field.setValue(value);
+                continue;
+            }
+            long max=key.startsWith("san_") || key.equals("luck_current") ? 99 : key.startsWith("deathSave") ? 3 : key.equals("exhaustion") ? 6 : Integer.MAX_VALUE;
+            try {
+                if (!value.matches("[0-9]+") || Long.parseLong(value)>max) throw new NumberFormatException();
+            } catch (NumberFormatException error) { throw ApiException.invalid("场次资源须为有效范围内的非负整数："+key); }
+            field.setValue(value);
+        }
+        return values;
+    }
+
+    private Map<String,Object> decode(Map<String,Object> row) {
+        try { row.put("values", json.readTree((String)row.get("values"))); return row; }
+        catch (JsonProcessingException error) { throw new IllegalStateException(error); }
+    }
+}
+
+@RestController
+@RequestMapping("/api/channels/{channel}/campaign/play-sessions")
+class CampaignPlaySessionsController {
+    private final CampaignPlaySessions sessions;
+    CampaignPlaySessionsController(CampaignPlaySessions sessions) { this.sessions=sessions; }
+    @GetMapping
+    List<Map<String,Object>> list(Accounts.Identity actor,@PathVariable long channel) { return sessions.list(channel,actor.id()); }
+    @PostMapping
+    Map<String,Object> start(Accounts.Identity actor,@PathVariable long channel) { return sessions.start(channel,actor.id()); }
+    @PatchMapping("/{session}")
+    Map<String,Object> close(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.close(channel,actor.id(),session); }
+    @GetMapping("/{session}/characters")
+    List<Map<String,Object>> characters(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.characters(channel,actor.id(),session); }
+    @PutMapping("/{session}/characters/{character}")
+    Map<String,Object> save(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session,@PathVariable long character,@RequestBody JsonNode input) { return sessions.save(channel,actor.id(),session,character,input); }
+}

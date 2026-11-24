@@ -19,7 +19,7 @@ class PersonalCharacters {
     private static final Pattern FIELD_KEY = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,63}");
     private static final String COLUMNS = """
             id,name,system_key AS system,revision,sheet_data::text AS data,
-            fields::text AS fields,field_values::text AS "values",rule_name
+            fields::text AS fields,field_values::text AS "values",rule_name,legacy_play_state::text AS legacy_play_state
             """;
 
     record SheetInput(String name, String system, Integer revision, JsonNode data, List<String> values) {}
@@ -117,6 +117,13 @@ class PersonalCharacters {
     private Map<String, Object> decode(Map<String, Object> row) {
         try {
             row.put("data", json.readTree((String) row.get("data")));
+            var data = (com.fasterxml.jackson.databind.node.ObjectNode) row.get("data");
+            for (String key : CampaignPlaySessions.runtimeKeys((String) row.get("system"))) data.remove(key);
+            Object legacy = row.remove("legacyPlayState");
+            if (legacy instanceof String text) {
+                var state = json.readTree(text);
+                if (!state.isEmpty()) row.put("legacyPlayState", state);
+            }
             if ("CUSTOM".equals(row.get("system"))) {
                 row.put("fields", json.readTree((String) row.get("fields")));
                 row.put("values", json.readTree((String) row.get("values")));

@@ -13,6 +13,29 @@ class PersonalCharactersTest {
     private final ObjectMapper json = new ObjectMapper();
 
     @Test
+    void ownerReadsSeparateLegacyStateAndPreserveUnrelatedFields() {
+        var db = new Database(null) {
+            @Override List<Map<String, Object>> rows(String sql, Object... args) {
+                assertTrue(sql.contains("WHERE owner_id=?"));
+                assertArrayEquals(new Object[]{9L}, args);
+                var row = new LinkedHashMap<String, Object>();
+                row.put("system", "COC7");
+                row.put("data", "{\"hp_current\":\"9\",\"hp_max\":\"12\",\"notes\":\"keep\"}");
+                row.put("legacyPlayState", "{\"hp_current\":\"9\",\"conditions\":\"heterogeneous old note\"}");
+                return List.of(row);
+            }
+        };
+        var row = new PersonalCharacters(db, json, null).list(9).getFirst();
+        var data = (com.fasterxml.jackson.databind.JsonNode)row.get("data");
+        assertFalse(data.has("hp_current"));
+        assertEquals("12", data.path("hp_max").textValue());
+        assertEquals("keep", data.path("notes").textValue());
+        var legacy = (com.fasterxml.jackson.databind.JsonNode)row.get("legacyPlayState");
+        assertEquals("9", legacy.path("hp_current").textValue());
+        assertEquals("heterogeneous old note", legacy.path("conditions").textValue());
+    }
+
+    @Test
     void acceptsFlatTextWithoutChangingNotesOrStableFieldKeys() throws Exception {
         var data = json.readTree("{\"ability.strength\":\"50\",\"currentHp\":\"12\",\"notes\":\"  line\\n  \"}");
         assertEquals(Map.of("ability.strength", "50", "currentHp", "12", "notes", "  line\n  "),

@@ -1,0 +1,126 @@
+package chat.tabletop;
+
+import static org.junit.jupiter.api.Assertions.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+
+class CampaignPlaySessionsTest {
+    private final ObjectMapper json=new ObjectMapper();
+
+    @Test void validatesSystemSpecificResourcesAndBoundedIntegers() throws Exception {
+        assertEquals(Map.of("san_current","99","conditions","  note  "),CampaignPlaySessions.validateValues("COC7",json.readTree("{\"san_current\":\"99\",\"conditions\":\"  note  \"}")));
+        for (String value:List.of("-1","1.5","","100","99999999999999999999999")) {
+            invalid(() -> CampaignPlaySessions.validateValues("COC7",json.createObjectNode().put("san_current",value)));
+        }
+        invalid(() -> CampaignPlaySessions.validateValues("COC7",json.createObjectNode().put("hitPoints","1")));
+        invalid(() -> CampaignPlaySessions.validateValues("DND2024",json.createObjectNode().put("deathSaveFailures","4")));
+        invalid(() -> CampaignPlaySessions.validateValues("DND2024",json.createObjectNode().put("exhaustion","7")));
+        invalid(() -> CampaignPlaySessions.validateValues("DND2024",json.createObjectNode().put("heroicInspiration","true")));
+        assertDoesNotThrow(() -> CampaignPlaySessions.validateValues("DND2024",json.createObjectNode().put("heroicInspiration","yes").put("remainingHitDice","2d8 + 1d10").put("spellSlots9Remaining","0")));
+    }
+
+    @Test void pausedCampaignRetainsOpenSessionButCannotStartAnother() {
+        var db=new SessionDatabase();
+        var campaigns=new AccessCampaigns();
+        var events=new ArrayList<Object>();
+        var service=new CampaignPlaySessions(db,campaigns,json,events::add);
+        assertEquals(7L,service.start(3,9).get("id"));
+        assertTrue(events.isEmpty());
+        db.active=false;
+        invalid(() -> service.start(3,9));
+        assertTrue(events.isEmpty());
+        campaigns.started=true;
+        assertEquals(7L,service.start(3,9).get("id"));
+        assertEquals(1,events.size());
+        assertTrue(campaigns.locked);
+    }
+
+    @Test void spectatorsAndNonManagersCannotStartSessions() {
+        var db=new SessionDatabase();
+        var access=new AccessCampaigns();
+        access.manager=false;
+        var service=new CampaignPlaySessions(db,access,json,event -> {});
+        assertEquals(403,assertThrows(ApiException.class,() -> service.list(3,9)).status);
+        db.player=true;
+        assertDoesNotThrow(() -> service.list(3,9));
+        assertEquals(403,assertThrows(ApiException.class,() -> service.start(3,9)).status);
+    }
+
+    @Test void closedOrWrongChannelSessionsAndWrongOwnerCardsCannotBeWritten() {
+        var db=new SessionDatabase();
+        var service=new CampaignPlaySessions(db,new AccessCampaigns(),json,event -> {});
+        var body=json.createObjectNode().put("revision",0).set("values",json.createObjectNode().put("hp_current","3"));
+        db.closed=true;
+        invalid(() -> service.save(3,9,7,42,body));
+        db.closed=false;
+        db.missingRun=true;
+        assertEquals(404,assertThrows(ApiException.class,() -> service.save(3,9,8,42,body)).status);
+        assertArrayEquals(new Object[]{3L,8L},db.lastArgs);
+        db.missingRun=false;
+        db.missingCard=true;
+        assertEquals(404,assertThrows(ApiException.class,() -> service.save(3,9,7,43,body)).status);
+        assertArrayEquals(new Object[]{43L,9L},db.lastArgs);
+        assertEquals(0,db.writes);
+    }
+
+    @Test void optimisticWritesAreScopedAndNeverBroadcastPrivateValues() {
+        var db=new SessionDatabase();
+        var events=new ArrayList<Object>();
+        var service=new CampaignPlaySessions(db,new AccessCampaigns(),json,events::add);
+        var body=json.createObjectNode().put("revision",0).set("values",json.createObjectNode().put("hp_current","3"));
+        db.writeResult=0;
+        assertEquals(409,assertThrows(ApiException.class,() -> service.save(3,9,7,42,body)).status);
+        assertArrayEquals(new Object[]{7L,3L,42L,9L,"{\"hp_current\":\"3\"}"},db.lastArgs);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)body).put("revision",2);
+        db.writeResult=1;
+        assertEquals(42L,service.save(3,9,7,42,body).get("characterId"));
+        assertTrue(db.lastSql.contains("p.channel_id=?"));
+        assertArrayEquals(new Object[]{7L,3L,42L,9L},db.lastArgs);
+        assertTrue(events.isEmpty());
+    }
+
+    private static void invalid(org.junit.jupiter.api.function.Executable action) {
+        assertEquals(400,assertThrows(ApiException.class,action).status);
+    }
+    private static class AccessCampaigns extends Campaigns {
+        boolean manager=true,started=false,locked=false;
+        AccessCampaigns() { super(null,null,null); }
+        @Override Map<String,Object> scope(long channel,long actor,boolean lock,boolean requireView) {
+            assertTrue(requireView); locked=lock;
+            return Map.of("started",started);
+        }
+        @Override boolean canManage(Map<String,Object> scope,long actor) { return manager; }
+    }
+    private static class SessionDatabase extends Database {
+        boolean active=true,player=false,closed=false,missingRun=false,missingCard=false;
+        int writes=0,writeResult=1;
+        Object[] lastArgs;
+        String lastSql;
+        SessionDatabase() { super(null); }
+        @Override Optional<Map<String,Object>> find(String sql,Object... args) {
+            lastArgs=args; lastSql=sql;
+            if (sql.contains("campaign_participants")) return player ? Optional.of(Map.of("userId",9L)) : Optional.empty();
+            return active ? Optional.of(Map.of("id",7L)) : Optional.empty();
+        }
+        @Override List<Map<String,Object>> rows(String sql,Object... args) { return List.of(); }
+        @Override Map<String,Object> one(String sql,Object... args) {
+            lastArgs=args; lastSql=sql;
+            if (sql.startsWith("SELECT ended_at")) {
+                if (missingRun) throw ApiException.missing();
+                var row=new LinkedHashMap<String,Object>(); row.put("endedAt",closed ? Instant.now() : null); return row;
+            }
+            if (sql.startsWith("SELECT system_key")) {
+                if (missingCard) throw ApiException.missing(); return Map.of("system","COC7");
+            }
+            if (sql.contains("JOIN character_sheets")) return new LinkedHashMap<>(Map.of("characterId",42L,"values","{\"hp_current\":\"3\"}"));
+            return Map.of("id",7L);
+        }
+        @Override int update(String sql,Object... args) { writes++;lastSql=sql;lastArgs=args;return writeResult; }
+    }
+}
