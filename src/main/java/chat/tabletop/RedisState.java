@@ -24,9 +24,13 @@ class RedisState {
     }
 
     void limit(String bucket, String key, int maximum, int seconds) {
+        if (rateLimited(bucket, key, maximum, seconds)) throw ApiException.rateLimited();
+    }
+
+    boolean rateLimited(String bucket, String key, int maximum, int seconds) {
         Long count = redis.execute(RATE, List.of("trpg:limit:" + bucket + ":" + Accounts.hash(key)),
                 Integer.toString(seconds));
-        if (count != null && count > maximum) throw new ApiException(429, "操作太频繁，请稍后再试");
+        return count != null && count > maximum;
     }
 
     void touch(long user) {

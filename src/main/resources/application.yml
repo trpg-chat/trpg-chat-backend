@@ -6,6 +6,10 @@ server:
 spring:
   lifecycle:
     timeout-per-shutdown-phase: 25s
+  servlet:
+    multipart:
+      max-file-size: 8MB
+      max-request-size: 9MB
   datasource:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:55432/trpg}
     username: ${DATABASE_USER:trpg}

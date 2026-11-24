@@ -3,7 +3,9 @@ package chat.tabletop;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -13,10 +15,16 @@ class Announcements {
     private static final String ACTIVE = "withdrawn_at IS NULL AND expires_at > now()";
     private static final Pattern VERSION = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}");
     private final Database db;
+    private final AuditLog audit;
+    private final ApplicationEventPublisher events;
 
-    Announcements(Database db) {
+    Announcements(Database db, AuditLog audit, ApplicationEventPublisher events) {
         this.db = db;
+        this.audit = audit;
+        this.events = events;
     }
+
+    record Changed() {}
 
     record Draft(String title, String body, Integer durationHours, String releaseVersion) {}
 
@@ -47,22 +55,34 @@ class Announcements {
 
     @PostMapping("/admin/announcements")
     @PlatformAdmin
+    @Transactional
     @ResponseStatus(HttpStatus.CREATED)
     Map<String, Object> publish(Accounts.Identity actor, @RequestBody Draft draft) {
         int hours = draft.durationHours() == null ? 0 : draft.durationHours();
         if (hours < 1 || hours > 168) throw ApiException.invalid("显示时长须为 1 到 168 小时");
-        return db.one("""
+        String title = Input.required(draft.title(), 100, "公告标题");
+        var announcement = db.one("""
                 INSERT INTO platform_announcements(actor_id,title,body,release_version,expires_at)
                 VALUES (?,?,?,?,now()+make_interval(hours => ?)) RETURNING
-                """ + FIELDS, actor.id(), Input.required(draft.title(), 100, "公告标题"),
+                """ + FIELDS, actor.id(), title,
                 Input.required(draft.body(), 2000, "公告正文"), releaseVersion(draft.releaseVersion()), hours);
+        audit.record(actor.id(), "PUBLISH_ANNOUNCEMENT", "ANNOUNCEMENT", (long) announcement.get("id"), title, "");
+        events.publishEvent(new Changed());
+        return announcement;
     }
 
     @DeleteMapping("/admin/announcements/{id}")
     @PlatformAdmin
+    @Transactional
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void withdraw(@PathVariable long id) {
-        db.update("UPDATE platform_announcements SET withdrawn_at=now() WHERE id=? AND withdrawn_at IS NULL", id);
+    void withdraw(Accounts.Identity actor, @PathVariable long id) {
+        db.find("""
+                UPDATE platform_announcements SET withdrawn_at=now()
+                WHERE id=? AND withdrawn_at IS NULL RETURNING title
+                """, id).ifPresent(announcement -> {
+            audit.record(actor.id(), "WITHDRAW_ANNOUNCEMENT", "ANNOUNCEMENT", id, (String) announcement.get("title"), "");
+            events.publishEvent(new Changed());
+        });
     }
 
     private static String releaseVersion(String value) {

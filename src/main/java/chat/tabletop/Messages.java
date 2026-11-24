@@ -1,5 +1,7 @@
 package chat.tabletop;
 
+import static chat.tabletop.Permissions.*;
+
 import java.util.List;
 import java.util.Map;
 import org.springframework.context.ApplicationEventPublisher;
@@ -23,32 +25,28 @@ class Messages {
             """;
 
     private static final String VISIBLE = """
-            WHERE m.channel_id=? AND EXISTS (
-              SELECT 1 FROM channels c JOIN servers s ON s.id=c.server_id
-              JOIN members me ON me.server_id=s.id JOIN users viewer ON viewer.id=me.user_id
-              WHERE c.id=m.channel_id AND me.user_id=? AND NOT s.disabled AND NOT c.archived
-                AND NOT viewer.banned AND (NOT c.private_channel OR me.role IN ('OWNER','ADMIN'))
-            )
+            WHERE m.channel_id=? AND 'VIEW_CHANNEL'=ANY(trpg_channel_permissions(m.channel_id,?))
             """;
     private static final int PIN_LIMIT = 20;
 
     record Updated(Map<String, Object> message) {}
     record PinsChanged(long channelId) {}
+    record ReadChanged(long userId) {}
 
     private final Database db;
-    private final Rooms rooms;
+    private final Permissions permissions;
     private final ApplicationEventPublisher events;
 
-    Messages(Database db, Rooms rooms, ApplicationEventPublisher events) {
+    Messages(Database db, Permissions permissions, ApplicationEventPublisher events) {
         this.db = db;
-        this.rooms = rooms;
+        this.permissions = permissions;
         this.events = events;
     }
 
     @Transactional(readOnly = true)
     List<Map<String, Object>> history(long channel, long user, Long before, Long after) {
         if (before != null && after != null) throw ApiException.invalid("只能指定一个分页位置");
-        rooms.channel(channel, user);
+        permissions.requireChannel(channel, user, VIEW_CHANNEL);
         if (after != null) return db.rows(QUERY + VISIBLE + " AND m.id>? ORDER BY m.id LIMIT 50", channel, user, after);
         var page = before == null
                 ? db.rows(QUERY + VISIBLE + " ORDER BY m.id DESC LIMIT 50", channel, user)
@@ -56,18 +54,11 @@ class Messages {
         return page.reversed();
     }
 
-    private Map<String, Object> lockRoom(long channel, long user) {
-        var room = rooms.channel(channel, user);
-        rooms.lockServer((long) room.get("serverId"));
-        db.one("SELECT id FROM users WHERE id=? AND NOT banned FOR SHARE", user);
-        return rooms.channel(channel, user);
-    }
-
     @Transactional
     Map<String, Object> send(long channel, long user, String text, Long replyTo) {
         String body = Input.required(text, 4000, "消息");
         var roll = DiceRoll.parse(body);
-        lockRoom(channel, user);
+        permissions.lockChannel(channel, user, SEND_MESSAGES);
         if (replyTo != null) {
             db.find("SELECT id FROM messages WHERE id=? AND channel_id=? AND NOT deleted", replyTo, channel)
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
@@ -83,7 +74,7 @@ class Messages {
 
     @Transactional
     Map<String, Object> markRead(long channel, long user, long message) {
-        return db.one("""
+        var position = db.one("""
                 INSERT INTO channel_reads(channel_id,user_id,last_read_message_id)
                 SELECT m.channel_id,?,m.id FROM messages m
                 """ + VISIBLE + """
@@ -92,19 +83,20 @@ class Messages {
                   last_read_message_id=GREATEST(channel_reads.last_read_message_id,EXCLUDED.last_read_message_id)
                 RETURNING last_read_message_id
                 """, user, channel, user, message);
+        events.publishEvent(new ReadChanged(user));
+        return position;
     }
 
     @Transactional(readOnly = true)
     List<Map<String, Object>> pins(long channel, long user) {
-        rooms.channel(channel, user);
+        permissions.requireChannel(channel, user, VIEW_CHANNEL);
         return db.rows(QUERY + " JOIN channel_pins p ON p.channel_id=m.channel_id AND p.message_id=m.id "
                 + VISIBLE + " AND NOT m.deleted ORDER BY p.pinned_at DESC,m.id DESC", channel, user);
     }
 
     @Transactional
     void setPinned(long channel, long user, long message, boolean pinned) {
-        var room = lockRoom(channel, user);
-        if ("MEMBER".equals(room.get("role"))) throw ApiException.forbidden();
+        permissions.lockChannel(channel, user, MANAGE_MESSAGES);
         if (!pinned) {
             removePin(channel, message);
             return;
@@ -130,8 +122,9 @@ class Messages {
     Map<String, Object> edit(long id, long user, String text, boolean delete) {
         var existing = db.one("SELECT channel_id,author_id,dice_formula FROM messages WHERE id=?", id);
         long channel = (long) existing.get("channelId");
-        lockRoom(channel, user);
-        if ((long) existing.get("authorId") != user) throw ApiException.forbidden();
+        boolean own = (long) existing.get("authorId") == user;
+        permissions.lockChannel(channel, user, delete ? (own ? VIEW_CHANNEL : MANAGE_MESSAGES) : SEND_MESSAGES);
+        if (!own && !delete) throw ApiException.forbidden();
         if (!delete && existing.get("diceFormula") != null) {
             throw ApiException.invalid("掷骰结果不能编辑");
         }
@@ -157,7 +150,7 @@ class Messages {
     void report(long id, long reporter, String reason) {
         var existing = db.one("SELECT channel_id FROM messages WHERE id=?", id);
         long channel = (long) existing.get("channelId");
-        lockRoom(channel, reporter);
+        permissions.lockChannel(channel, reporter, VIEW_CHANNEL);
         var current = db.one("SELECT author_id,body FROM messages WHERE id=? AND NOT deleted", id);
         if ((long) current.get("authorId") == reporter) throw ApiException.invalid("不能举报自己的消息");
         db.update("INSERT INTO reports(message_id,reporter_id,body,reason) VALUES (?,?,?,?)",
