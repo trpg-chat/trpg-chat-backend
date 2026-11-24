@@ -32,7 +32,7 @@ import org.springframework.web.bind.annotation.*;
 @Service
 class Accounts implements ApplicationRunner {
     static final String COOKIE = "trpg_session";
-    static final String USER_FIELDS = "id, email, name, avatar_url, platform_admin";
+    static final String USER_FIELDS = "id, email, name, avatar_url, platform_admin, true AS personal_characters";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Duration SESSION_LIFETIME = Duration.ofDays(14);
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);

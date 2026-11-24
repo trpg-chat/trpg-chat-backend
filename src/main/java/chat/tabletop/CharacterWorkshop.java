@@ -152,14 +152,14 @@ class CharacterWorkshop {
         }).toList();
     }
 
-    private String validateValues(String fields, List<String> values) {
+    String validateValues(String fields, List<String> values) {
         List<RuleField> definitions;
         try {
             definitions = json.readValue(fields, FIELDS_TYPE);
         } catch (JsonProcessingException error) {
             throw new IllegalStateException(error);
         }
-        if (values == null || values.size() != definitions.size() || values.contains(null)) {
+        if (values == null || values.size() != definitions.size() || values.stream().anyMatch(java.util.Objects::isNull)) {
             throw ApiException.invalid("人物卡字段与规则不匹配");
         }
         var cleaned = values.stream().map(value -> optionalText(value, 1000)).toList();
