@@ -419,6 +419,7 @@ class RoomsController {
                 """, id).stream().filter(entry -> visibleIds.contains(entry.get("lobbyId"))
                         && visibleIds.contains(entry.get("channelId"))).toList();
         server.put("campaignLobbies", campaignLobbies);
+        server.put("characterWorkshop", true);
         var grants = (List<?>) server.get("permissions");
         boolean managesCategories = grants.contains(MANAGE_ROLES) || grants.contains(MANAGE_CHANNELS);
         var visibleCategories = channels.stream().map(channel -> channel.get("categoryId"))
