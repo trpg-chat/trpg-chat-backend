@@ -26,7 +26,8 @@ class CharacterWorkshop {
             """;
 
     record RuleField(String label, String type) {}
-    record RuleInput(String name, String description, List<RuleField> fields, boolean copyAllowed, int revision) {}
+    record RuleInput(String name, String description, List<RuleField> fields, boolean copyAllowed, int revision,
+                     List<RuleChecks.Check> checks) {}
     record SheetInput(long ruleId, int revision, String name, List<String> values) {}
     record Workshop(List<Map<String, Object>> rules, List<Map<String, Object>> sheets,
                     List<Map<String, Object>> copySources, boolean canManage) {}
@@ -34,25 +35,31 @@ class CharacterWorkshop {
     private final Database db;
     private final Permissions permissions;
     private final ObjectMapper json;
+    private final RuleChecks ruleChecks;
 
-    CharacterWorkshop(Database db, Permissions permissions, ObjectMapper json) {
+    CharacterWorkshop(Database db, Permissions permissions, ObjectMapper json, RuleChecks ruleChecks) {
         this.db = db;
         this.permissions = permissions;
         this.json = json;
+        this.ruleChecks = ruleChecks;
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Workshop list(long server, long actor) {
         boolean canManage = permissions.server(server, actor).grants().contains(MANAGE_SERVER);
         var rules = db.rows("""
-                SELECT id,name,description,fields::text AS fields,copy_allowed,source_server_name,revision
+                SELECT id,name,description,fields::text AS fields,copy_allowed,source_server_name,revision,
+                       roll_checks::text AS checks
                 FROM character_rules WHERE server_id=? ORDER BY id
                 """, server);
         var sheets = db.rows("""
                 SELECT id,name,rule_name,fields::text AS fields,field_values::text AS "values",revision
                 FROM character_sheets WHERE server_id=? AND owner_id=? ORDER BY id
                 """, server, actor);
-        for (var rule : rules) decode(rule, "fields");
+        for (var rule : rules) {
+            decode(rule, "fields");
+            rule.put("checks", ruleChecks.read((String) rule.get("checks")));
+        }
         for (var sheet : sheets) {
             decode(sheet, "fields");
             decode(sheet, "values");
@@ -69,26 +76,28 @@ class CharacterWorkshop {
         String name = Input.required(input.name(), 80, "规则名称");
         String description = optionalText(input.description(), 4000);
         String fields = encode(validateFields(input.fields()));
+        String checks = ruleChecks.write(input.checks());
         if (rule == null) {
             db.update("""
-                    INSERT INTO character_rules(server_id,name,description,fields,copy_allowed)
-                    VALUES (?,?,?,?::jsonb,?)
-                    """, server, name, description, fields, input.copyAllowed());
+                    INSERT INTO character_rules(server_id,name,description,fields,copy_allowed,roll_checks)
+                    VALUES (?,?,?,?::jsonb,?,COALESCE(?::jsonb,'[]'::jsonb))
+                    """, server, name, description, fields, input.copyAllowed(), checks);
             return;
         }
         db.one("SELECT id FROM character_rules WHERE server_id=? AND id=?", server, rule);
         checkRevision(db.update("""
-                UPDATE character_rules SET name=?,description=?,fields=?::jsonb,copy_allowed=?,revision=revision+1
+                UPDATE character_rules SET name=?,description=?,fields=?::jsonb,copy_allowed=?,
+                       roll_checks=COALESCE(?::jsonb,roll_checks),revision=revision+1
                 WHERE server_id=? AND id=? AND revision=?
-                """, name, description, fields, input.copyAllowed(), server, rule, input.revision()));
+                """, name, description, fields, input.copyAllowed(), checks, server, rule, input.revision()));
     }
 
     @Transactional
     void copyRule(long server, long actor, long sourceRule) {
         permissions.lockServer(server, actor).require(MANAGE_SERVER);
         int copied = db.update("""
-                INSERT INTO character_rules(server_id,name,description,fields,source_server_name)
-                SELECT ?,r.name,r.description,r.fields,s.name
+                INSERT INTO character_rules(server_id,name,description,fields,source_server_name,roll_checks)
+                SELECT ?,r.name,r.description,r.fields,s.name,r.roll_checks
                 """ + COPYABLE + " AND r.id=?", server, actor, server, sourceRule);
         if (copied == 0) throw ApiException.missing();
     }
@@ -129,8 +138,8 @@ class CharacterWorkshop {
     }
 
     private static List<RuleField> validateFields(List<RuleField> fields) {
-        if (fields == null || fields.isEmpty() || fields.size() > 24) {
-            throw ApiException.invalid("规则须包含 1–24 个人物卡字段");
+        if (fields == null || fields.size() > 24) {
+            throw ApiException.invalid("规则最多包含 24 个人物卡字段");
         }
         var labels = new HashSet<String>();
         return fields.stream().map(field -> {

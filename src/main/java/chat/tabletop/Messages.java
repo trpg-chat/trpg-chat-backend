@@ -18,7 +18,10 @@ class Messages {
               original.deleted AS reply_deleted, author.name AS reply_author_name,
               CASE WHEN NOT m.deleted THEN m.dice_formula END AS dice_formula,
               CASE WHEN NOT m.deleted THEN array_to_string(m.dice_rolls, ',') END AS dice_rolls,
-              CASE WHEN NOT m.deleted THEN m.dice_total END AS dice_total
+              CASE WHEN NOT m.deleted THEN m.dice_total END AS dice_total,
+              CASE WHEN NOT m.deleted THEN m.dice_rule_name END AS dice_rule_name,
+              CASE WHEN NOT m.deleted THEN m.dice_check_name END AS dice_check_name,
+              CASE WHEN NOT m.deleted THEN m.dice_outcome END AS dice_outcome
             FROM messages m JOIN users u ON u.id=m.author_id
             LEFT JOIN messages original ON original.id=m.reply_to_id
             LEFT JOIN users author ON author.id=original.author_id
@@ -36,11 +39,13 @@ class Messages {
     private final Database db;
     private final Permissions permissions;
     private final ApplicationEventPublisher events;
+    private final RuleChecks ruleChecks;
 
-    Messages(Database db, Permissions permissions, ApplicationEventPublisher events) {
+    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, RuleChecks ruleChecks) {
         this.db = db;
         this.permissions = permissions;
         this.events = events;
+        this.ruleChecks = ruleChecks;
     }
 
     @Transactional(readOnly = true)
@@ -57,19 +62,29 @@ class Messages {
     @Transactional
     Map<String, Object> send(long channel, long user, String text, Long replyTo) {
         String body = Input.required(text, 4000, "消息");
-        var roll = DiceRoll.parse(body);
-        permissions.lockChannel(channel, user, SEND_MESSAGES);
+        var room = permissions.lockChannel(channel, user, SEND_MESSAGES);
         if (replyTo != null) {
             db.find("SELECT id FROM messages WHERE id=? AND channel_id=? AND NOT deleted", replyTo, channel)
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
         }
+        var roll = roll((long) room.get("serverId"), body);
         long id = (long) db.one("""
-                INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total)
-                VALUES (?,?,?,?,?,string_to_array(?, ',')::integer[],?) RETURNING id
+                INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total,
+                                     dice_rule_name,dice_check_name,dice_outcome)
+                VALUES (?,?,?,?,?,string_to_array(?, ',')::integer[],?,?,?,?) RETURNING id
                 """, channel, user, roll == null ? body : roll.body(), replyTo,
                 roll == null ? null : roll.formula(), roll == null ? null : roll.rolls(),
-                roll == null ? null : roll.total()).get("id");
+                roll == null ? null : roll.total(), roll == null ? null : roll.ruleName(),
+                roll == null ? null : roll.checkName(), roll == null ? null : roll.outcome()).get("id");
         return publish(id);
+    }
+
+    private RuleDice roll(long server, String body) {
+        String expression = DiceRoll.commandExpression(body);
+        if (expression == null) return null;
+        if ("rule".equalsIgnoreCase(expression.split("\\s+", 2)[0])) return ruleChecks.roll(server, expression);
+        var builtin = BuiltinRolls.parse(expression);
+        return builtin == null ? RuleDice.plain(DiceRoll.parseExpression(expression)) : builtin;
     }
 
     @Transactional
