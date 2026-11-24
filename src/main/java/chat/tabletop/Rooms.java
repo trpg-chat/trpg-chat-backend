@@ -62,6 +62,7 @@ class Rooms {
         if (file != null) writeIcon(id, null, file);
         db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'OWNER')", id, actor);
         db.update("INSERT INTO channels(server_id,name,position) VALUES (?, '大厅', 0)", id);
+        defaultCampaignLobby(id);
         return membership(id, actor);
     }
 
@@ -152,6 +153,15 @@ class Rooms {
         if (!Set.of("TEXT", "TABLETOP", "TICKET").contains(type)) throw ApiException.invalid("无效的频道类型");
         permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
         validateCategory(server, category);
+        var channel = insertChannel(server, actor, name, category, restricted, type);
+        if ("TABLETOP".equals(type)) {
+            addCampaignEntry(server, defaultCampaignLobby(server), (long) channel.get("id"), (String) channel.get("name"), "");
+        }
+        changed(server);
+        return channel;
+    }
+
+    Map<String, Object> insertChannel(long server, long actor, String name, Long category, boolean restricted, String type) {
         var channel = db.one("""
                 INSERT INTO channels(server_id,category_id,name,private_channel,kind,position)
                 SELECT ?,?,?,?,?,COALESCE(MAX(position)+1,0) FROM channels
@@ -161,8 +171,16 @@ class Rooms {
         if ("TABLETOP".equals(type)) {
             db.update("UPDATE campaign_sessions SET host_id=? WHERE channel_id=?", actor, channel.get("id"));
         }
-        changed(server);
         return withChannelGrants(channel, actor);
+    }
+
+    void addCampaignEntry(long server, long lobby, long campaign, String title, String description) {
+        db.update("INSERT INTO channel_tickets(server_id,board_id,campaign_id,title,description) VALUES (?,?,?,?,?)",
+                server, lobby, campaign, title, description);
+    }
+
+    private long defaultCampaignLobby(long server) {
+        return (long) db.one("SELECT trpg_default_campaign_lobby(?) AS id", server).get("id");
     }
 
     @Transactional
@@ -220,6 +238,16 @@ class Rooms {
     void removeChannel(long id, long actor) {
         var room = permissions.lockChannel(id, actor, MANAGE_CHANNELS);
         long server = (long) room.get("serverId");
+        if ("TICKET".equals(room.get("kind")) && db.find("""
+                SELECT 1 FROM channel_tickets t JOIN channels c ON c.id=t.campaign_id AND NOT c.archived
+                WHERE t.board_id=? AND NOT EXISTS (
+                    SELECT FROM channel_tickets other JOIN channels b ON b.id=other.board_id
+                    WHERE other.campaign_id=t.campaign_id AND other.board_id<>t.board_id
+                      AND b.kind='TICKET' AND NOT b.archived
+                ) LIMIT 1
+                """, id).isPresent()) {
+            throw new ApiException(409, "请先将大厅内的跑团关联到其他大厅，或归档这些跑团");
+        }
         db.update("UPDATE channels SET archived=true WHERE id=?", id);
         changed(server);
     }
@@ -382,6 +410,15 @@ class RoomsController {
                     return channel;
                 }).toList();
         server.put("channels", channels);
+        var visibleIds = channels.stream().map(channel -> channel.get("id")).collect(Collectors.toSet());
+        var campaignLobbies = db.rows("""
+                SELECT t.board_id AS lobby_id,t.campaign_id AS channel_id FROM channel_tickets t
+                JOIN channels b ON b.id=t.board_id AND b.kind='TICKET'
+                JOIN channels c ON c.id=t.campaign_id AND c.kind='TABLETOP'
+                WHERE t.server_id=? ORDER BY t.board_id,t.id
+                """, id).stream().filter(entry -> visibleIds.contains(entry.get("lobbyId"))
+                        && visibleIds.contains(entry.get("channelId"))).toList();
+        server.put("campaignLobbies", campaignLobbies);
         var grants = (List<?>) server.get("permissions");
         boolean managesCategories = grants.contains(MANAGE_ROLES) || grants.contains(MANAGE_CHANNELS);
         var visibleCategories = channels.stream().map(channel -> channel.get("categoryId"))
