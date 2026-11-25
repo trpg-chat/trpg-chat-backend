@@ -55,13 +55,8 @@ class RuleDiceTest {
     }
 
     @Test
-    void fateReportsAllFourOutcomeBands() {
-        assertEquals("失败 · 差值 -1", builtin("fate 3 +2", 2, 2, 2, 2).outcome());
-        assertEquals("平手 · 差值 +0", builtin("fate 2 +2", 2, 2, 2, 2).outcome());
-        var success = builtin("fate 2 +2", 3, 1, 2, 3);
-        assertEquals("1,-1,0,1", success.rolls());
-        assertEquals("成功 · 差值 +1", success.outcome());
-        assertEquals("成功并获得额外收益 · 差值 +3", builtin("fate 2 +2", 3, 3, 3, 2).outcome());
+    void fateCommandsAreNoLongerAvailable() {
+        assertThrows(ApiException.class, () -> builtin("fate 3 +2"));
     }
 
     @Test

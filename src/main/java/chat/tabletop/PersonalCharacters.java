@@ -26,12 +26,10 @@ class PersonalCharacters {
 
     private final Database db;
     private final ObjectMapper json;
-    private final CharacterWorkshop workshop;
 
-    PersonalCharacters(Database db, ObjectMapper json, CharacterWorkshop workshop) {
+    PersonalCharacters(Database db, ObjectMapper json) {
         this.db = db;
         this.json = json;
-        this.workshop = workshop;
     }
 
     @Transactional(readOnly = true)
@@ -64,25 +62,14 @@ class PersonalCharacters {
             throw ApiException.invalid("请提供有效的人物卡版本");
         }
         String name = Input.required(input.name(), 80, "人物名称");
-        int changed;
-        if ("CUSTOM".equals(system)) {
-            if (input.data() != null && !validateData(input.data()).isEmpty()) {
-                throw ApiException.invalid("自定义人物卡须使用原有字段");
-            }
-            String values = workshop.validateValues((String) existing.get("fields"), input.values());
-            changed = db.update("""
-                    UPDATE character_sheets SET name=?,field_values=?::jsonb,revision=revision+1
-                    WHERE owner_id=? AND id=? AND revision=?
-                    """, name, values, owner, id, input.revision());
-        } else {
-            rejectValues(input.values());
-            if (input.data() == null) throw ApiException.invalid("请提供人物卡内容");
-            String data = encode(validateData(input.data()));
-            changed = db.update("""
-                    UPDATE character_sheets SET name=?,sheet_data=?::jsonb,revision=revision+1
-                    WHERE owner_id=? AND id=? AND revision=?
-                    """, name, data, owner, id, input.revision());
-        }
+        if ("CUSTOM".equals(system)) throw ApiException.invalid("历史自定义人物卡仅供查看");
+        rejectValues(input.values());
+        if (input.data() == null) throw ApiException.invalid("请提供人物卡内容");
+        String data = encode(validateData(input.data()));
+        int changed = db.update("""
+                UPDATE character_sheets SET name=?,sheet_data=?::jsonb,revision=revision+1
+                WHERE owner_id=? AND id=? AND revision=?
+                """, name, data, owner, id, input.revision());
         if (changed == 0) throw new ApiException(409, "人物卡已更新，请重新打开后再保存");
         return decode(db.one("SELECT " + COLUMNS + " FROM character_sheets WHERE owner_id=? AND id=?", owner, id));
     }

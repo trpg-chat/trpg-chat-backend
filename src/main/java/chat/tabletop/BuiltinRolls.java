@@ -26,31 +26,14 @@ final class BuiltinRolls {
     static RuleDice parse(String expression, IntUnaryOperator roller) {
         String trimmed = expression.strip();
         String first = trimmed.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
-        if (!first.equals("coc") && !first.equals("dnd") && !first.equals("fate")) return null;
+        if (first.equals("fate")) throw ApiException.invalid("Fate 掷骰已停用，规则检定仅支持 CoC 和 D&D");
+        if (!first.equals("coc") && !first.equals("dnd")) return null;
         if (trimmed.length() > 256) throw invalid();
         String[] parts = trimmed.toLowerCase(Locale.ROOT).split("\\s+");
         return switch (first) {
             case "coc" -> coc(parts, roller);
-            case "fate" -> fate(parts, roller);
             default -> dnd(parts, roller);
         };
-    }
-
-    private static RuleDice fate(String[] parts, IntUnaryOperator roller) {
-        if (parts.length != 3) throw invalid();
-        int target = number(parts[1], -1000000, 1000000);
-        int modifier = number(parts[2], -1000000, 1000000);
-        int total = modifier;
-        var rolls = new ArrayList<String>();
-        for (int i = 0; i < 4; i++) {
-            int face = roller.applyAsInt(3) - 2;
-            total += face;
-            rolls.add(String.valueOf(face));
-        }
-        int shifts = total - target;
-        String outcome = shifts < 0 ? "失败" : shifts == 0 ? "平手" : shifts < 3 ? "成功" : "成功并获得额外收益";
-        return new RuleDice("fate " + target + " " + signed(modifier), String.join(",", rolls), total,
-                "Fate Core", "4dF 检定 · 目标 " + target, outcome + " · 差值 " + signed(shifts));
     }
 
     static RuleDice percentile(int target) {
@@ -209,6 +192,6 @@ final class BuiltinRolls {
     private static ApiException invalid() {
         return ApiException.invalid("请检查规则掷骰格式。CoC 示例 /roll coc 65 hard +1。"
                 + "D&D 示例 /roll dnd attack 15 +5 adv、/roll dnd death - 0 或 /roll dnd damage 1d8+2d6+3 critical。"
-                + "Fate 示例 /roll fate 3 +2。修正值绝对值最多 1000000，伤害公式最多 100 颗骰，单骰 2 至 10000 面");
+                + "修正值绝对值最多 1000000，伤害公式最多 100 颗骰，单骰 2 至 10000 面");
     }
 }

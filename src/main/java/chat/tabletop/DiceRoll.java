@@ -6,7 +6,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 record DiceRoll(String formula, String rolls, int total) {
-    private static final Pattern COMMAND = Pattern.compile("/roll(?:\\s+|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMMAND = Pattern.compile("/roll(?:\\s+|$)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS);
     private static final Pattern FORMULA = Pattern.compile("([0-9]{0,3})d([0-9]{1,5})(?:\\s*([+-])\\s*([0-9]{1,7}))?",
             Pattern.CASE_INSENSITIVE);
     private static final SecureRandom RANDOM = new SecureRandom();

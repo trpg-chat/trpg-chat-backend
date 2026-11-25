@@ -25,7 +25,7 @@ class PersonalCharactersTest {
                 return List.of(row);
             }
         };
-        var row = new PersonalCharacters(db, json, null).list(9).getFirst();
+        var row = new PersonalCharacters(db, json).list(9).getFirst();
         var data = (com.fasterxml.jackson.databind.JsonNode)row.get("data");
         assertFalse(data.has("hp_current"));
         assertEquals("12", data.path("hp_max").textValue());
@@ -73,7 +73,7 @@ class PersonalCharactersTest {
     @Test
     void privateCardsAreQueriedThroughOwnerBeforeOtherValidation() {
         var db = new CardDatabase();
-        var cards = new PersonalCharacters(db, json, null);
+        var cards = new PersonalCharacters(db, json);
         db.visible = false;
         var error = assertThrows(ApiException.class, () -> cards.update(9, 42,
                 new PersonalCharacters.SheetInput(null, null, null, null, null)));
@@ -85,7 +85,7 @@ class PersonalCharactersTest {
     @Test
     void staleRevisionCannotOverwriteOrChangeCardSystem() {
         var db = new CardDatabase();
-        var cards = new PersonalCharacters(db, json, null);
+        var cards = new PersonalCharacters(db, json);
         var error = assertThrows(ApiException.class, () -> cards.update(9, 42,
                 new PersonalCharacters.SheetInput("Updated", "COC7", 2, json.createObjectNode(), null)));
         assertEquals(409, error.status);
@@ -96,13 +96,12 @@ class PersonalCharactersTest {
     }
 
     @Test
-    void personalLegacyEditsRetainOriginalNumberValidation() {
+    void personalLegacyCardsAreReadOnly() {
         var db = new CardDatabase();
         db.system = "CUSTOM";
-        var workshop = new CharacterWorkshop(db, null, json, null);
-        var cards = new PersonalCharacters(db, json, workshop);
+        var cards = new PersonalCharacters(db, json);
         assertInvalid(() -> cards.update(9, 42,
-                new PersonalCharacters.SheetInput("Updated", "CUSTOM", 3, null, List.of("not a number"))));
+                new PersonalCharacters.SheetInput("Updated", "CUSTOM", 3, null, List.of("42"))));
         assertEquals(0, db.updateCalls);
     }
 

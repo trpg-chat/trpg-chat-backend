@@ -39,15 +39,12 @@ class Messages {
     private final Database db;
     private final Permissions permissions;
     private final ApplicationEventPublisher events;
-    private final RuleChecks ruleChecks;
     private final CampaignPlaySessions playSessions;
 
-    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, RuleChecks ruleChecks,
-             CampaignPlaySessions playSessions) {
+    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, CampaignPlaySessions playSessions) {
         this.db = db;
         this.permissions = permissions;
         this.events = events;
-        this.ruleChecks = ruleChecks;
         this.playSessions = playSessions;
     }
 
@@ -70,7 +67,7 @@ class Messages {
             db.find("SELECT id FROM messages WHERE id=? AND channel_id=? AND NOT deleted", replyTo, channel)
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
         }
-        var roll = roll((long) room.get("serverId"), body);
+        var roll = roll(channel, user, "TABLETOP".equals(room.get("kind")), body);
         return insert(channel, user, roll == null ? body : roll.body(), replyTo, roll);
     }
 
@@ -93,10 +90,20 @@ class Messages {
         return publish(id);
     }
 
-    private RuleDice roll(long server, String body) {
+    private RuleDice roll(long channel, long actor, boolean campaign, String body) {
         String expression = DiceRoll.commandExpression(body);
         if (expression == null) return null;
-        if ("rule".equalsIgnoreCase(expression.split("\\s+", 2)[0])) return ruleChecks.roll(server, expression);
+        expression = expression.strip();
+        if (expression.isEmpty()) throw ApiException.invalid("请在 /roll 后输入骰式或检定名称，例如 /roll d20 或 /roll 幸运");
+        String first = expression.split("(?U)\\s+", 2)[0];
+        if ("rule".equalsIgnoreCase(first)) throw ApiException.invalid("服务器自定义检定已停用");
+        boolean explicitCard = "card".equalsIgnoreCase(first);
+        if (explicitCard || CharacterChecks.startsWithHan(expression)) {
+            if (!campaign) throw ApiException.invalid("按名称掷骰需要在已指定规则的跑团频道进行");
+            String check = explicitCard ? expression.substring(first.length()).strip() : expression;
+            if (check.isEmpty()) throw ApiException.invalid("请在 /roll card 后输入检定名称或标识");
+            return playSessions.rollNamed(channel, actor, check);
+        }
         var builtin = BuiltinRolls.parse(expression);
         return builtin == null ? RuleDice.plain(DiceRoll.parseExpression(expression)) : builtin;
     }

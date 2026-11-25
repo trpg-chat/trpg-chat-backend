@@ -62,6 +62,35 @@ class CharacterChecksTest {
                 new CharacterChecks.Request(2, 3, "spellAttack", null, null, null, null, null))).status);
     }
 
+    @Test void namedCocCommandsUseCurrentLuckAndApplyOptionalDice() throws Exception {
+        var context = context("COC7", """
+                {"luck_initial":"70","spot_hidden":"66","additional_skills":"操作 机械42%"}
+                """, """
+                {"luck_current":"33"}
+                """);
+        assertEquals("/roll 幸运", check(context, "luck_current").command());
+        assertEquals("d100 ≤ 33", CharacterChecks.rollNamed(context, "幸运").formula());
+        assertEquals("d100 ≤ 33", CharacterChecks.rollNamed(context, "幸运检定").formula());
+        assertEquals("coc 66 hard +1", CharacterChecks.rollNamed(context, "侦查 hard 1").formula());
+        assertEquals("coc 42 regular +0", CharacterChecks.rollNamed(context, "操作 机械").formula());
+        assertThrows(ApiException.class, () -> CharacterChecks.rollNamed(context, "幸运 hard"));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollNamed(context, "未知技能"));
+    }
+
+    @Test void namedDndCommandsAcceptTargetAdvantageAndEnglishCheckIds() throws Exception {
+        var context = context("DND2024", "{\"wisdom\":\"16\"}", "{}");
+        var result = CharacterChecks.rollNamed(context, "察觉 15 adv");
+        assertEquals("dnd check 15 +3 adv", result.formula());
+        assertEquals("dnd check - +5 dis", CharacterChecks.rollNamed(context, "perception dis 2").formula());
+        assertThrows(ApiException.class, () -> CharacterChecks.rollNamed(context, "察觉 15 adv 1 extra"));
+    }
+
+    @Test void namedCommandsRejectAmbiguousLabelsAndKeepDistinctChecksAddressable() throws Exception {
+        var context = context("COC7", "{\"additional_skills\":\"侦查90%\"}", "{}");
+        assertThrows(ApiException.class, () -> CharacterChecks.rollNamed(context, "侦查"));
+        assertEquals("coc 90 regular +0", CharacterChecks.rollNamed(context, "extra0").formula());
+    }
+
     private CharacterChecks.Context context(String system, String data, String values) throws Exception {
         JsonNode card = json.readTree(data);
         JsonNode state = json.readTree(values);

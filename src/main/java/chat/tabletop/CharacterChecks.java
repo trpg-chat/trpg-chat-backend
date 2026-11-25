@@ -1,14 +1,27 @@
 package chat.tabletop;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** Resolves linked checks from the latest saved card and session state. */
 final class CharacterChecks {
     record Context(String name, String system, int cardRevision, int stateRevision, JsonNode card, JsonNode state) {}
-    record Check(String id, String label, String kind, int value) {}
+    record Check(String id, String label, String kind, int value) {
+        String commandName() {
+            return "percentile".equals(kind) && label.endsWith("检定") ? label.substring(0, label.length() - 2) : label;
+        }
+
+        @JsonProperty("command")
+        public String command() {
+            String name = commandName();
+            return startsWithHan(name) ? "/roll " + name : "/roll card " + id;
+        }
+    }
+
     record Preview(int cardRevision, int stateRevision, List<Check> checks) {}
     record Request(Integer cardRevision, Integer stateRevision, String checkId, Integer target, String difficulty,
                    Integer bonusDice, String advantage, Integer adjustment) {}
@@ -149,6 +162,70 @@ final class CharacterChecks {
         }
         var check = preview.checks().stream().filter(item -> item.id().equals(request.checkId())).findFirst()
                 .orElseThrow(() -> ApiException.invalid("该角色当前无法使用此检定"));
+        return roll(context, check, request);
+    }
+
+    static RuleDice rollNamed(Context context, String expression) {
+        Check matched = null;
+        int length = 0;
+        boolean ambiguous = false;
+        for (var check : preview(context).checks()) {
+            for (String label : List.of(check.id(), check.commandName(), check.label())) {
+                if (!expression.startsWith(label)
+                        || (expression.length() > label.length() && !Character.isWhitespace(expression.charAt(label.length())))) continue;
+                if (label.length() > length) {
+                    matched = check;
+                    length = label.length();
+                    ambiguous = false;
+                } else if (label.length() == length && !check.equals(matched)) {
+                    ambiguous = true;
+                }
+            }
+        }
+        if (matched == null) throw ApiException.invalid("未找到该角色的检定，请在团务中查看可用名称");
+        if (ambiguous) throw ApiException.invalid("有多项检定使用这个名称，请在角色卡上区分名称后重试");
+        String options = expression.substring(length).strip().toLowerCase(Locale.ROOT);
+        return roll(context, matched, namedRequest(matched, options));
+    }
+
+    static boolean startsWithHan(String value) {
+        return !value.isEmpty() && Character.UnicodeScript.of(value.codePointAt(0)) == Character.UnicodeScript.HAN;
+    }
+
+    private static Request namedRequest(Check check, String options) {
+        String[] args = options.isEmpty() ? new String[0] : options.split("(?U)\\s+");
+        try {
+            if ("percentile".equals(check.kind())) {
+                if (args.length != 0) throw namedFormat();
+                return new Request(null, null, check.id(), null, null, null, null, null);
+            }
+            if (check.kind().startsWith("coc")) {
+                if (args.length > 2) throw namedFormat();
+                String difficulty = args.length == 0 ? null : args[0];
+                Integer bonus = args.length < 2 ? null : Integer.valueOf(args[1]);
+                return new Request(null, null, check.id(), null, difficulty, bonus, null, null);
+            }
+            if (args.length > 3) throw namedFormat();
+            int index = 0;
+            Integer target = null;
+            if (args.length > 0 && !List.of("normal", "adv", "dis").contains(args[0])) {
+                if (!"-".equals(args[index])) target = Integer.valueOf(args[index]);
+                index++;
+            }
+            String advantage = index < args.length ? args[index++] : null;
+            Integer adjustment = index < args.length ? Integer.valueOf(args[index++]) : null;
+            if (index != args.length || target != null && List.of("initiative", "death").contains(check.kind())) throw namedFormat();
+            return new Request(null, null, check.id(), target, null, null, advantage, adjustment);
+        } catch (NumberFormatException invalid) {
+            throw namedFormat();
+        }
+    }
+
+    private static ApiException namedFormat() {
+        return ApiException.invalid("角色检定格式如 /roll 幸运、/roll 侦查 hard 1 或 /roll 察觉 15 adv");
+    }
+
+    private static RuleDice roll(Context context, Check check, Request request) {
         RuleDice dice = switch (check.kind()) {
             case "percentile" -> BuiltinRolls.percentile(check.value());
             case "cocAbility", "cocSkill" -> {

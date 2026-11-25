@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -26,12 +27,12 @@ class Campaigns {
     record State(Map<String,Object> host, List<Map<String,Object>> admins, boolean audienceAllowed,
                  boolean started, String myRole, String myStatus, boolean canManage, boolean canAssignAdmins,
                  List<Map<String,Object>> participants, List<Map<String,Object>> announcements, boolean playSessionsEnabled,
-                 boolean characterChecksEnabled) {}
+                 boolean characterChecksEnabled, String ruleSystem) {}
 
     Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
         if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
         var room = db.one("""
-                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,
+                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,cs.rule_system,
                   EXISTS(SELECT FROM campaign_admins a WHERE a.channel_id=c.id AND a.user_id=m.user_id) AS campaign_admin
                 FROM channels c JOIN servers s ON s.id=c.server_id
                 JOIN members m ON m.server_id=c.server_id AND m.user_id=?
@@ -82,14 +83,14 @@ class Campaigns {
                 WHERE p.channel_id=? AND NOT u.banned ORDER BY p.status,u.name,u.id
                 """, channel) : List.<Map<String,Object>>of();
         return new State(host, admins, (boolean) scope.get("audienceAllowed"), (boolean) scope.get("started"),
-                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true, true);
+                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true, true, (String) scope.get("ruleSystem"));
     }
 
     @Transactional
     State update(long channel, long actor, JsonNode body) {
         var scope = manage(channel, actor);
         if (!body.isObject() || !body.has("hostId") && !body.has("adminIds")
-                && !body.has("audienceAllowed") && !body.has("started")) {
+                && !body.has("audienceAllowed") && !body.has("started") && !body.has("ruleSystem")) {
             throw ApiException.invalid("请选择要更新的跑团设置");
         }
         if ((body.has("hostId") || body.has("adminIds")) && !canAssign(scope, actor)) throw ApiException.forbidden();
@@ -117,6 +118,21 @@ class Campaigns {
             db.update("UPDATE channels SET private_channel=? WHERE id=?", !allowed, channel);
         }
         if (body.has("started")) db.update("UPDATE campaign_sessions SET started=? WHERE channel_id=?", bool(body.get("started")), channel);
+        if (body.has("ruleSystem")) {
+            JsonNode value = body.get("ruleSystem");
+            String ruleSystem = value.isNull() ? null : value.textValue();
+            if (!value.isNull() && !"COC7".equals(ruleSystem) && !"DND2024".equals(ruleSystem)) {
+                throw ApiException.invalid("跑团规则仅支持 CoC 第七版和 D&D 2024");
+            }
+            if (!Objects.equals(scope.get("ruleSystem"), ruleSystem)) {
+                db.update("UPDATE campaign_sessions SET rule_system=? WHERE channel_id=?", ruleSystem, channel);
+                db.update("""
+                        UPDATE campaign_play_characters p SET active_for_checks=false
+                        FROM campaign_play_sessions s WHERE s.id=p.session_id AND s.channel_id=p.channel_id
+                          AND p.channel_id=? AND s.ended_at IS NULL AND p.active_for_checks
+                        """, channel);
+            }
+        }
         changed(channel, server);
         // A transferring host can lose access immediately; return the committed settings without reauthorizing.
         return readState(channel, actor, scope(channel, actor, false, false));

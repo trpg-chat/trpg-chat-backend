@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -17,7 +18,14 @@ class CampaignPlaySessions {
     private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "conditions");
     private static final Set<String> DND = Set.of("hitPoints", "temporaryHitPoints", "remainingHitDice", "heroicInspiration", "deathSaveSuccesses", "deathSaveFailures", "exhaustion", "conditions", "pactSlotsRemaining", "spellSlots1Remaining", "spellSlots2Remaining", "spellSlots3Remaining", "spellSlots4Remaining", "spellSlots5Remaining", "spellSlots6Remaining", "spellSlots7Remaining", "spellSlots8Remaining", "spellSlots9Remaining");
     private static final String SESSION = "id,started_at,ended_at";
-    private static final String CHARACTER = "p.character_id,c.name,c.system_key AS system,p.revision,p.state_values::text AS values";
+    private static final String CHARACTER = "p.character_id,c.name,c.system_key AS system,p.revision,p.active_for_checks,p.state_values::text AS values";
+    private static final String CHECK_CONTEXT = """
+            SELECT s.ended_at,c.name,c.system_key AS system,c.revision AS card_revision,c.sheet_data::text AS data,
+                   p.revision AS state_revision,p.state_values::text AS values
+            FROM campaign_play_sessions s
+            JOIN campaign_play_characters p ON p.session_id=s.id AND p.channel_id=s.channel_id
+            JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id
+            """;
     private final Database db;
     private final Campaigns campaigns;
     private final ObjectMapper json;
@@ -101,15 +109,50 @@ class CampaignPlaySessions {
     // Sends already hold the same server lock as session edits and role changes.
     CharacterChecks.Context checkContext(long channel, long actor, long session, long character) {
         scope(channel, actor, false, false);
-        var row = db.one("""
-                SELECT s.ended_at,c.name,c.system_key AS system,c.revision AS card_revision,c.sheet_data::text AS data,
-                       p.revision AS state_revision,p.state_values::text AS values
-                FROM campaign_play_sessions s
-                JOIN campaign_play_characters p ON p.session_id=s.id AND p.channel_id=s.channel_id
-                JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id
-                WHERE s.channel_id=? AND s.id=? AND p.character_id=? AND p.owner_id=?
-                """, channel, session, character, actor);
+        var row = db.one(CHECK_CONTEXT + " WHERE s.channel_id=? AND s.id=? AND p.character_id=? AND p.owner_id=?",
+                channel, session, character, actor);
         if (row.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能使用角色检定");
+        return decodeContext(row);
+    }
+
+    @Transactional
+    void selectCharacter(long channel, long actor, long session, Long character) {
+        var scope = scope(channel, actor, true, false);
+        var run = db.one("SELECT ended_at FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        if (run.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能选择检定角色");
+        if (character != null) {
+            String system = (String) scope.get("ruleSystem");
+            if (system == null) throw ApiException.invalid("请先在团务中指定跑团规则");
+            db.find("""
+                    SELECT p.character_id FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id
+                    WHERE p.session_id=? AND p.channel_id=? AND p.owner_id=? AND p.character_id=? AND c.system_key=?
+                    """, session, channel, actor, character, system)
+                    .orElseThrow(() -> ApiException.invalid("请选择符合本团规则且已保存本场状态的角色卡"));
+        }
+        db.update("""
+                UPDATE campaign_play_characters SET active_for_checks=false
+                WHERE session_id=? AND channel_id=? AND owner_id=? AND active_for_checks
+                """, session, channel, actor);
+        if (character != null) {
+            db.update("""
+                    UPDATE campaign_play_characters SET active_for_checks=true
+                    WHERE session_id=? AND channel_id=? AND owner_id=? AND character_id=?
+                    """, session, channel, actor, character);
+        }
+    }
+
+    RuleDice rollNamed(long channel, long actor, String expression) {
+        var scope = scope(channel, actor, false, false);
+        String system = (String) scope.get("ruleSystem");
+        if (system == null) throw ApiException.invalid("请先在团务中指定 CoC 或 D&D 规则");
+        var row = db.find(CHECK_CONTEXT + """
+                WHERE s.channel_id=? AND s.ended_at IS NULL AND p.owner_id=? AND p.active_for_checks AND c.system_key=?
+                """, channel, actor, system)
+                .orElseThrow(() -> ApiException.invalid("请在当前场次选择已保存本场状态的检定角色"));
+        return CharacterChecks.rollNamed(decodeContext(row), expression);
+    }
+
+    private CharacterChecks.Context decodeContext(Map<String,Object> row) {
         try {
             return new CharacterChecks.Context((String) row.get("name"), (String) row.get("system"),
                     (int) row.get("cardRevision"), (int) row.get("stateRevision"),
@@ -169,6 +212,17 @@ class CampaignPlaySessionsController {
                                    @PathVariable long character) {
         return sessions.checkPreview(channel, actor.id(), session, character);
     }
+    @PutMapping("/{session}/active-character")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void selectCharacter(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session,
+                         @RequestBody JsonNode input) {
+        var character = input.path("characterId");
+        if (!character.isNull() && (!character.isIntegralNumber() || !character.canConvertToLong() || character.longValue() <= 0)) {
+            throw ApiException.invalid("请选择有效的检定角色");
+        }
+        sessions.selectCharacter(channel, actor.id(), session, character.isNull() ? null : character.longValue());
+    }
+
     @PutMapping("/{session}/characters/{character}")
     Map<String,Object> save(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session,@PathVariable long character,@RequestBody JsonNode input) { return sessions.save(channel,actor.id(),session,character,input); }
 }
