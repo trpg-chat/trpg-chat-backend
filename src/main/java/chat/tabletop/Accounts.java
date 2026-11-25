@@ -217,6 +217,10 @@ class Accounts implements ApplicationRunner {
                 events.publishEvent(new Rooms.AccessChanged());
             }
         }
+        clearSessionCookie(response);
+    }
+
+    void clearSessionCookie(HttpServletResponse response) {
         cookie(response, "", Duration.ZERO);
     }
 
@@ -263,6 +267,30 @@ class Accounts implements ApplicationRunner {
         db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), userId);
         revokeSessions(userId);
     }
+
+    @Transactional
+    void changePassword(Identity identity, String currentPassword, String newPassword) {
+        String validated = Input.password(newPassword);
+        String current;
+        try {
+            current = Input.password(currentPassword);
+        } catch (ApiException invalidCurrent) {
+            throw ApiException.invalid("当前密码不正确");
+        }
+
+        long id = identity.id();
+        var user = db.one("SELECT password_hash FROM users WHERE id=? FOR UPDATE", id);
+        if (authenticateSession(identity.sessionHash()).isEmpty()) {
+            throw new ApiException(401, "请先登录");
+        }
+        if (!passwords.matches(current, (String) user.get("passwordHash"))) {
+            throw ApiException.invalid("当前密码不正确");
+        }
+        if (current.equals(validated)) throw ApiException.invalid("新密码须与当前密码不同");
+
+        db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), id);
+        revokeSessions(id);
+    }
 }
 
 @RestController
@@ -281,6 +309,7 @@ class AuthController {
     record Registration(String email, String password, String name, String qqNumber) {}
     record Credentials(String email, String qqNumber, String password) {}
     record Profile(String name, String avatarUrl) {}
+    record PasswordChange(String currentPassword, String newPassword) {}
     record Email(String email) {}
     record Reset(String token, String password) {}
 
@@ -321,6 +350,14 @@ class AuthController {
     Map<String, Object> profile(Accounts.Identity identity, @RequestBody Profile body) {
         return db.one("UPDATE users SET name=?, avatar_url=? WHERE id=? RETURNING " + Accounts.USER_FIELDS,
                 Input.required(body.name(), 40, "昵称"), Input.imageUrl(body.avatarUrl()), identity.id());
+    }
+
+    @PatchMapping("/password")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void changePassword(Accounts.Identity identity, @RequestBody PasswordChange body, HttpServletResponse response) {
+        redis.limit("change-password", Long.toString(identity.id()), 8, 300);
+        accounts.changePassword(identity, body.currentPassword(), body.newPassword());
+        accounts.clearSessionCookie(response);
     }
 
     @PostMapping("/forgot")
