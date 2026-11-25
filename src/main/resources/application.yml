@@ -14,6 +14,9 @@ spring:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:55432/trpg}
     username: ${DATABASE_USER:trpg}
     password: ${DATABASE_PASSWORD:trpg-local}
+  flyway:
+    postgresql:
+      transactional-lock: false
   data:
     redis:
       host: ${REDIS_HOST:localhost}
