@@ -48,12 +48,14 @@ class WebAccess implements WebMvcConfigurer {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
                     throws java.io.IOException {
-                response.setHeader("Cache-Control", "no-store");
                 String method = request.getMethod();
+                String path = request.getRequestURI();
+                if (!CocOccupationsController.PATH.equals(path) || !("GET".equals(method) || "HEAD".equals(method))) {
+                    response.setHeader("Cache-Control", "no-store");
+                }
                 if (!Set.of("GET", "HEAD", "OPTIONS").contains(method) && !sameOrigin(request)) {
                     return reject(response, 403, "请求来源无效");
                 }
-                String path = request.getRequestURI();
                 if (method.equals("POST") && PUBLIC.contains(path)) return true;
                 if (method.equals("GET") && path.equals("/api/announcements/deployment-ready")) return true;
                 var identity = accounts.authenticate(Accounts.sessionToken(request));
@@ -70,6 +72,7 @@ class WebAccess implements WebMvcConfigurer {
     }
 
     private boolean reject(HttpServletResponse response, int status, String message) throws java.io.IOException {
+        response.setHeader("Cache-Control", "no-store");
         response.setStatus(status);
         response.setContentType("application/json");
         json.writeValue(response.getOutputStream(), Map.of("message", message));

@@ -19,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 /** Shared immutable CoC catalog. WebAccess authenticates all /api paths. */
 @RestController
 class CocOccupationsController {
+    static final String PATH = "/api/characters/coc/occupations";
     private final byte[] catalog;
     private final String etag;
 
@@ -33,7 +34,7 @@ class CocOccupationsController {
         }
     }
 
-    @GetMapping(value = "/api/characters/coc/occupations", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = PATH, produces = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<byte[]> occupations(@RequestHeader(value = "If-None-Match", required = false) String conditional) {
         boolean unchanged = conditional != null && Arrays.stream(conditional.split(","))
                 .map(String::trim).anyMatch(value -> "*".equals(value) || etag.equals(value) || ("W/" + etag).equals(value));
