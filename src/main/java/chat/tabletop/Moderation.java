@@ -13,23 +13,11 @@ import org.springframework.web.bind.annotation.*;
 @Service
 class Moderation {
     private final Database db;
-    private final Rooms rooms;
     private final AuditLog audit;
 
-    Moderation(Database db, Rooms rooms, AuditLog audit) {
+    Moderation(Database db, AuditLog audit) {
         this.db = db;
-        this.rooms = rooms;
         this.audit = audit;
-    }
-
-    @Transactional
-    void server(long actor, long target, boolean disabled, String reason) {
-        String note = Input.required(reason, 500, "操作原因");
-        var server = db.one("SELECT name,disabled FROM servers WHERE id=? FOR UPDATE", target);
-        if (Boolean.valueOf(disabled).equals(server.get("disabled"))) return;
-        db.update("UPDATE servers SET disabled=? WHERE id=?", disabled, target);
-        if (disabled) rooms.changed();
-        audit.record(actor, disabled ? "DISABLE_SERVER" : "ENABLE_SERVER", "SERVER", target, (String) server.get("name"), note);
     }
 
     @Transactional
@@ -57,7 +45,6 @@ class ModerationController {
         this.moderation = moderation;
     }
 
-    record ServerAction(Boolean disabled, String reason) {}
     record ReportAction(String status, String reason) {}
 
     private int offset(int page) {
@@ -76,17 +63,6 @@ class ModerationController {
 
     private Map<String, Object> page(List<Map<String, Object>> results) {
         return Map.of("items", results.stream().limit(PAGE_SIZE).toList(), "hasMore", results.size() > PAGE_SIZE);
-    }
-
-    @GetMapping("/servers")
-    Map<String, Object> servers(@RequestParam(defaultValue = "") String q, @RequestParam(defaultValue = "0") int page) {
-        String query = search(q);
-        return page(db.rows("""
-                SELECT s.id,s.name,u.name AS owner_name,s.disabled,s.created_at FROM servers s
-                JOIN users u ON u.id=s.owner_id
-                WHERE position(lower(?) in lower(s.name))>0 OR position(lower(?) in lower(u.name))>0
-                ORDER BY s.id DESC LIMIT ? OFFSET ?
-                """, query, query, PAGE_SIZE + 1, offset(page)));
     }
 
     @GetMapping("/reports")
@@ -144,13 +120,6 @@ class ModerationController {
                 ORDER BY a.id DESC LIMIT ? OFFSET ?
                 """, operation, operation, query, query, query, query, accountQuery, accountQuery, accountQuery,
                 from, before, PAGE_SIZE + 1, offset(page)));
-    }
-
-    @PatchMapping("/servers/{id}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    void server(Accounts.Identity actor, @PathVariable long id, @RequestBody ServerAction body) {
-        if (body.disabled() == null) throw ApiException.invalid("请选择服务器状态");
-        moderation.server(actor.id(), id, body.disabled(), body.reason());
     }
 
     @PatchMapping("/reports/{id}")

@@ -50,7 +50,7 @@ class Rooms {
         events.publishEvent(new AccessChanged());
     }
 
-    private void changed(long server) {
+    void changed(long server) {
         events.publishEvent(new AccessChanged(server));
     }
 
