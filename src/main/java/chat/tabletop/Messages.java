@@ -68,17 +68,21 @@ class Messages {
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
         }
         var roll = roll(channel, user, "TABLETOP".equals(room.get("kind")), body);
-        return insert(channel, user, roll == null ? body : roll.body(), replyTo, roll);
+        return insert(channel, user, roll == null ? body : roll.dice().body(), replyTo, roll);
     }
 
     @Transactional
     Map<String, Object> sendCharacterCheck(long channel, long user, long session, long character, CharacterChecks.Request request) {
         permissions.lockChannel(channel, user, SEND_MESSAGES);
-        var roll = CharacterChecks.roll(playSessions.checkContext(channel, user, session, character), request);
-        return insert(channel, user, roll.body(), null, roll);
+        var check = playSessions.rollCharacter(channel, user, session, character, request);
+        var roll = new MessageRoll(check.result().dice(), check);
+        return insert(channel, user, roll.dice().body(), null, roll);
     }
 
-    private Map<String, Object> insert(long channel, long user, String body, Long replyTo, RuleDice roll) {
+    private record MessageRoll(RuleDice dice, CampaignPlaySessions.CheckRoll linked) {}
+
+    private Map<String, Object> insert(long channel, long user, String body, Long replyTo, MessageRoll result) {
+        RuleDice roll = result == null ? null : result.dice();
         long id = (long) db.one("""
                 INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total,
                                      dice_rule_name,dice_check_name,dice_outcome)
@@ -87,10 +91,11 @@ class Messages {
                 roll == null ? null : roll.formula(), roll == null ? null : roll.rolls(),
                 roll == null ? null : roll.total(), roll == null ? null : roll.ruleName(),
                 roll == null ? null : roll.checkName(), roll == null ? null : roll.outcome()).get("id");
+        if (result != null) playSessions.recordSuccess(channel, user, result.linked(), id);
         return publish(id);
     }
 
-    private RuleDice roll(long channel, long actor, boolean campaign, String body) {
+    private MessageRoll roll(long channel, long actor, boolean campaign, String body) {
         String expression = DiceRoll.commandExpression(body);
         if (expression == null) return null;
         expression = expression.strip();
@@ -102,10 +107,11 @@ class Messages {
             if (!campaign) throw ApiException.invalid("按名称掷骰需要在已指定规则的跑团频道进行");
             String check = explicitCard ? expression.substring(first.length()).strip() : expression;
             if (check.isEmpty()) throw ApiException.invalid("请在 /roll card 后输入检定名称或标识");
-            return playSessions.rollNamed(channel, actor, check);
+            var linked = playSessions.rollNamedLinked(channel, actor, check);
+            return new MessageRoll(linked.result().dice(), linked);
         }
         var builtin = BuiltinRolls.parse(expression);
-        return builtin == null ? RuleDice.plain(DiceRoll.parseExpression(expression)) : builtin;
+        return new MessageRoll(builtin == null ? RuleDice.plain(DiceRoll.parseExpression(expression)) : builtin, null);
     }
 
     @Transactional

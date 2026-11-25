@@ -18,8 +18,8 @@ final class CocCustomSkills {
     private static final Pattern LINE_BREAK = Pattern.compile("\\R");
     private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    record Skill(String id, String name, int base, int occupation, int interest, boolean career) {
-        int total() { return base + occupation + interest; }
+    record Skill(String id, String name, int base, int occupation, int interest, int growth, boolean career) {
+        int total() { return base + occupation + interest + growth; }
     }
 
     private CocCustomSkills() {}
@@ -40,21 +40,25 @@ final class CocCustomSkills {
                 var base = entry.path("base");
                 var occupation = entry.path("occupation");
                 var interest = entry.path("interest");
+                var growth = entry.path("growth");
+                int growthPoints = growth.asInt(0);
                 var career = entry.path("career");
                 if (!entry.path("id").isTextual() || !ID.matcher(id).matches() || !ids.add(id)
                         || !entry.path("name").isTextual() || name.isEmpty() || name.length() > 80
                         || name.indexOf(0) >= 0 || LINE_BREAK.matcher(name).find() || !names.add(name)
                         || !base.isIntegralNumber() || !base.canConvertToInt()
                         || !occupation.isIntegralNumber() || !occupation.canConvertToInt()
-                        || !interest.isIntegralNumber() || !interest.canConvertToInt() || !career.isBoolean()) {
+                        || !interest.isIntegralNumber() || !interest.canConvertToInt()
+                        || (!growth.isMissingNode() && (!growth.isIntegralNumber() || !growth.canConvertToInt()))
+                        || !career.isBoolean()) {
                     throw ApiException.invalid("请填写有效且不重复的自定义技能名称与点数");
                 }
-                if (base.intValue() < 0 || occupation.intValue() < 0 || interest.intValue() < 0
-                        || (long) base.intValue() + occupation.intValue() + interest.intValue() > 999
+                if (base.intValue() < 0 || occupation.intValue() < 0 || interest.intValue() < 0 || growthPoints < 0
+                        || (long) base.intValue() + occupation.intValue() + interest.intValue() + growthPoints > 999
                         || (!career.booleanValue() && occupation.intValue() != 0)) {
                     throw ApiException.invalid("技能全值须在 0 至 999 之间，仅职业技能可分配职业加点");
                 }
-                skills.add(new Skill(id, name, base.intValue(), occupation.intValue(), interest.intValue(), career.booleanValue()));
+                skills.add(new Skill(id, name, base.intValue(), occupation.intValue(), interest.intValue(), growthPoints, career.booleanValue()));
             }
             return skills;
         } catch (JsonProcessingException invalid) {

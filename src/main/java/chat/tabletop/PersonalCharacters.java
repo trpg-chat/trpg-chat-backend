@@ -3,6 +3,7 @@ package chat.tabletop;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,7 @@ import org.springframework.web.bind.annotation.*;
 class PersonalCharacters {
     private static final Set<String> BUILT_INS = Set.of("COC7", "DND2024");
     private static final Pattern FIELD_KEY = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,63}");
+    private static final String JPEG_PREFIX = "data:image/jpeg;base64,";
     private static final String COLUMNS = """
             id,name,system_key AS system,revision,sheet_data::text AS data,share_token::text AS share_token,
             fields::text AS fields,field_values::text AS "values",rule_name,legacy_play_state::text AS legacy_play_state
@@ -101,6 +103,10 @@ class PersonalCharacters {
     }
 
     static Map<String, String> validateData(JsonNode data) {
+        return validateData(data, false);
+    }
+
+    static Map<String, String> validateData(JsonNode data, boolean cocPortrait) {
         var result = new LinkedHashMap<String, String>();
         if (data == null) return result;
         if (!data.isObject() || data.size() > 256) {
@@ -114,6 +120,13 @@ class PersonalCharacters {
                 throw ApiException.invalid("人物卡字段名称或内容类型无效");
             }
             String text = value.textValue();
+            if (cocPortrait && "portrait".equals(key)) {
+                if (!text.isEmpty()) {
+                    validatePortrait(text);
+                    result.put(key, text);
+                }
+                continue;
+            }
             total += key.length() + text.length();
             if (text.length() > 4000 || text.indexOf(0) >= 0 || total > 32768) {
                 throw ApiException.invalid("人物卡字段最多 4000 个字符，总内容最多 32768 个字符");
@@ -121,6 +134,19 @@ class PersonalCharacters {
             result.put(key, text);
         }
         return result;
+    }
+
+    private static void validatePortrait(String portrait) {
+        if (portrait.length() <= 60000 && portrait.startsWith(JPEG_PREFIX)) {
+            try {
+                byte[] bytes = Base64.getDecoder().decode(portrait.substring(JPEG_PREFIX.length()));
+                if (bytes.length >= 4 && bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xd8
+                        && bytes[bytes.length - 2] == (byte) 0xff && bytes[bytes.length - 1] == (byte) 0xd9) return;
+            } catch (IllegalArgumentException invalidBase64) {
+                // Fall through to the portrait validation error.
+            }
+        }
+        throw ApiException.invalid("调查员画像须为有效的 JPEG，且编码后最多 60000 个字符");
     }
 
     private static void rejectValues(List<String> values) {
@@ -160,7 +186,8 @@ class PersonalCharacters {
     }
 
     private String encodeSheet(String system, JsonNode payload) {
-        var data = validateData(payload);
+        var data = validateData(payload, "COC7".equals(system));
+        CampaignPlaySessions.runtimeKeys(system).forEach(data::remove);
         if ("COC7".equals(system)) CocCustomSkills.validate(data);
         return encode(data);
     }

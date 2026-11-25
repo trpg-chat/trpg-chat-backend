@@ -23,6 +23,7 @@ final class CharacterChecks {
     }
 
     record Preview(int cardRevision, int stateRevision, List<Check> checks) {}
+    record Resolved(RuleDice dice, Check check) {}
     record Request(Integer cardRevision, Integer stateRevision, String checkId, Integer target, String difficulty,
                    Integer bonusDice, String advantage, Integer adjustment) {}
     private record Ability(String key, String label) {}
@@ -78,7 +79,15 @@ final class CharacterChecks {
             new CocSkill("fighting_other", "其他格斗", null, true), new CocSkill("firearms_other", "其他射击", null, true),
             new CocSkill("language_other", "外语", 1, true), new CocSkill("art_craft", "艺术 / 手艺", 5, true),
             new CocSkill("science", "科学", 1, true), new CocSkill("pilot", "驾驶：飞行器", 1, true),
-            new CocSkill("survival", "生存", 10, true));
+            new CocSkill("survival", "生存", 10, true), new CocSkill("art_craft_two", "技艺②", 5, true),
+            new CocSkill("art_craft_three", "技艺③", 5, true), new CocSkill("fighting_other_two", "格斗②", 0, true),
+            new CocSkill("fighting_other_three", "格斗③", 0, true), new CocSkill("firearms_other_two", "射击②", 0, true),
+            new CocSkill("firearms_other_three", "射击③", 0, true), new CocSkill("language_other_two", "外语②", 1, true),
+            new CocSkill("language_other_three", "外语③", 1, true), new CocSkill("science_two", "科学②", 1, true),
+            new CocSkill("science_three", "科学③", 1, true), new CocSkill("operate_heavy_machinery", "操作重型机械", 1),
+            new CocSkill("animal_handling", "动物驯养", 5), new CocSkill("diving", "潜水", 1), new CocSkill("demolitions", "爆破", 1),
+            new CocSkill("lip_reading", "读唇", 1), new CocSkill("hypnosis", "催眠", 1), new CocSkill("artillery", "炮术", 1),
+            new CocSkill("lore", "学识", 1, true));
 
     private CharacterChecks() {}
 
@@ -163,6 +172,10 @@ final class CharacterChecks {
     }
 
     static RuleDice roll(Context context, Request request) {
+        return rollResolved(context, request).dice();
+    }
+
+    static Resolved rollResolved(Context context, Request request) {
         if (request == null || request.checkId() == null) throw ApiException.invalid("请选择角色检定");
         var preview = preview(context);
         if (!Integer.valueOf(preview.cardRevision()).equals(request.cardRevision())
@@ -171,10 +184,14 @@ final class CharacterChecks {
         }
         var check = preview.checks().stream().filter(item -> item.id().equals(request.checkId())).findFirst()
                 .orElseThrow(() -> ApiException.invalid("该角色当前无法使用此检定"));
-        return roll(context, check, request);
+        return new Resolved(roll(context, check, request), check);
     }
 
     static RuleDice rollNamed(Context context, String expression) {
+        return rollNamedResolved(context, expression).dice();
+    }
+
+    static Resolved rollNamedResolved(Context context, String expression) {
         Check matched = null;
         int length = 0;
         boolean ambiguous = false;
@@ -194,7 +211,7 @@ final class CharacterChecks {
         if (matched == null) throw ApiException.invalid("未找到该角色的检定，请在团务中查看可用名称");
         if (ambiguous) throw ApiException.invalid("有多项检定使用这个名称，请在角色卡上区分名称后重试");
         String options = expression.substring(length).strip().toLowerCase(Locale.ROOT);
-        return roll(context, matched, namedRequest(matched, options));
+        return new Resolved(roll(context, matched, namedRequest(matched, options)), matched);
     }
 
     static boolean startsWithHan(String value) {

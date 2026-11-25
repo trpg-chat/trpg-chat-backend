@@ -15,12 +15,12 @@ import org.springframework.web.bind.annotation.*;
 
 @Service
 class CampaignPlaySessions {
-    private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "conditions");
+    private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "armor_current", "movement_current", "cash_current", "ammo_current", "conditions");
     private static final Set<String> DND = Set.of("hitPoints", "temporaryHitPoints", "remainingHitDice", "heroicInspiration", "deathSaveSuccesses", "deathSaveFailures", "exhaustion", "conditions", "pactSlotsRemaining", "spellSlots1Remaining", "spellSlots2Remaining", "spellSlots3Remaining", "spellSlots4Remaining", "spellSlots5Remaining", "spellSlots6Remaining", "spellSlots7Remaining", "spellSlots8Remaining", "spellSlots9Remaining");
     private static final String SESSION = "id,started_at,ended_at";
     private static final String CHARACTER = "p.character_id,c.name,c.system_key AS system,p.revision,p.active_for_checks,p.state_values::text AS values";
     private static final String CHECK_CONTEXT = """
-            SELECT s.ended_at,c.name,c.system_key AS system,c.revision AS card_revision,c.sheet_data::text AS data,
+            SELECT s.id AS session_id,p.character_id,s.ended_at,c.name,c.system_key AS system,c.revision AS card_revision,c.sheet_data::text AS data,
                    p.revision AS state_revision,p.state_values::text AS values
             FROM campaign_play_sessions s
             JOIN campaign_play_characters p ON p.session_id=s.id AND p.channel_id=s.channel_id
@@ -142,6 +142,16 @@ class CampaignPlaySessions {
     }
 
     RuleDice rollNamed(long channel, long actor, String expression) {
+        return rollNamedLinked(channel, actor, expression).result().dice();
+    }
+
+    record CheckRoll(long sessionId, long characterId, CharacterChecks.Resolved result) {}
+
+    CheckRoll rollCharacter(long channel, long actor, long session, long character, CharacterChecks.Request request) {
+        return new CheckRoll(session, character, CharacterChecks.rollResolved(checkContext(channel, actor, session, character), request));
+    }
+
+    CheckRoll rollNamedLinked(long channel, long actor, String expression) {
         var scope = scope(channel, actor, false, false);
         String system = (String) scope.get("ruleSystem");
         if (system == null) throw ApiException.invalid("请先在团务中指定 CoC 或 D&D 规则");
@@ -149,7 +159,66 @@ class CampaignPlaySessions {
                 WHERE s.channel_id=? AND s.ended_at IS NULL AND p.owner_id=? AND p.active_for_checks AND c.system_key=?
                 """, channel, actor, system)
                 .orElseThrow(() -> ApiException.invalid("请在当前场次选择已保存本场状态的检定角色"));
-        return CharacterChecks.rollNamed(decodeContext(row), expression);
+        return new CheckRoll((long) row.get("sessionId"), (long) row.get("characterId"),
+                CharacterChecks.rollNamedResolved(decodeContext(row), expression));
+    }
+
+    // Called after message insertion within the send transaction and its server lock.
+    // A failed roll never touches existing marks; retries/repeated successes use unique keys.
+    void recordSuccess(long channel, long actor, CheckRoll roll, long message) {
+        if (roll == null || !"cocSkill".equals(roll.result().check().kind())
+                || roll.result().dice().outcome() == null || !roll.result().dice().outcome().endsWith("检定通过")) return;
+        var check = roll.result().check();
+        String skillKey = growthKey(check);
+        db.update("""
+                INSERT INTO campaign_coc_skill_marks(channel_id,character_id,owner_id,skill_key,skill_label)
+                VALUES (?,?,?,?,?) ON CONFLICT (channel_id,character_id,skill_key) DO NOTHING
+                """, channel, roll.characterId(), actor, skillKey, check.label());
+        db.update("""
+                INSERT INTO campaign_coc_skill_mark_sources(channel_id,character_id,skill_key,session_id,message_id)
+                VALUES (?,?,?,?,?) ON CONFLICT (channel_id,character_id,skill_key,session_id) DO NOTHING
+                """, channel, roll.characterId(), skillKey, roll.sessionId(), message);
+        events.publishEvent(new Tabletop.Changed(channel));
+    }
+
+    static String growthKey(CharacterChecks.Check check) {
+        // Legacy free-text rows have ordinal IDs; retain identity if those lines move.
+        return check.id().matches("extra[0-9]+")
+                ? "legacy:" + check.label().replaceAll("(?U)\\s+", " ").strip().toLowerCase(java.util.Locale.ROOT)
+                : check.id();
+    }
+
+    @Transactional(readOnly=true)
+    List<Map<String,Object>> skillMarks(long channel, long actor) {
+        scope(channel, actor, false, false);
+        var rows = db.rows("""
+                SELECT m.character_id,c.name,m.skill_key,m.skill_label,m.marked_at,
+                       p.session_id,p.message_id,p.marked_at AS source_marked_at,s.started_at,s.ended_at
+                FROM campaign_coc_skill_marks m
+                JOIN character_sheets c ON c.id=m.character_id AND c.owner_id=m.owner_id
+                LEFT JOIN campaign_coc_skill_mark_sources p
+                  ON p.channel_id=m.channel_id AND p.character_id=m.character_id AND p.skill_key=m.skill_key
+                LEFT JOIN campaign_play_sessions s ON s.id=p.session_id AND s.channel_id=p.channel_id
+                WHERE m.channel_id=? AND m.owner_id=?
+                ORDER BY m.character_id,m.marked_at,m.skill_key,p.session_id
+                """, channel, actor);
+        var marks = new LinkedHashMap<List<Object>,Map<String,Object>>();
+        for (var row : rows) {
+            var key = List.of(row.get("characterId"), row.get("skillKey"));
+            var mark = marks.computeIfAbsent(key, ignored -> {
+                var entry = new LinkedHashMap<String,Object>();
+                for (String field : List.of("characterId", "name", "skillKey", "skillLabel", "markedAt")) entry.put(field, row.get(field));
+                entry.put("sources", new java.util.ArrayList<Map<String,Object>>());
+                return entry;
+            });
+            if (row.get("sessionId") != null) {
+                var source = new LinkedHashMap<String,Object>();
+                for (String field : List.of("sessionId", "messageId", "sourceMarkedAt", "startedAt", "endedAt")) source.put(field, row.get(field));
+                @SuppressWarnings("unchecked") var sources = (List<Map<String,Object>>) mark.get("sources");
+                sources.add(source);
+            }
+        }
+        return List.copyOf(marks.values());
     }
 
     private CharacterChecks.Context decodeContext(Map<String,Object> row) {
@@ -174,6 +243,13 @@ class CampaignPlaySessions {
             String value=field.getValue().trim();
             if (!runtimeKeys(system).contains(key)) throw ApiException.invalid("无效的场次状态字段："+key);
             if (key.equals("conditions") || key.equals("remainingHitDice")) continue;
+            if (key.equals("cash_current")) {
+                if (!value.matches("[0-9]+(?:\\.[0-9]{1,2})?")) throw ApiException.invalid("当前现金须为非负金额，最多两位小数");
+                var amount = new java.math.BigDecimal(value);
+                if (amount.compareTo(java.math.BigDecimal.valueOf(Integer.MAX_VALUE)) > 0) throw ApiException.invalid("当前现金超出允许范围");
+                field.setValue(amount.stripTrailingZeros().toPlainString());
+                continue;
+            }
             if (key.equals("heroicInspiration")) {
                 if (!value.equals("yes") && !value.equals("no")) throw ApiException.invalid("英雄激励须为 yes 或 no");
                 field.setValue(value);
@@ -203,6 +279,8 @@ class CampaignPlaySessionsController {
     List<Map<String,Object>> list(Accounts.Identity actor,@PathVariable long channel) { return sessions.list(channel,actor.id()); }
     @PostMapping
     Map<String,Object> start(Accounts.Identity actor,@PathVariable long channel) { return sessions.start(channel,actor.id()); }
+    @GetMapping("/skill-marks")
+    List<Map<String,Object>> skillMarks(Accounts.Identity actor, @PathVariable long channel) { return sessions.skillMarks(channel,actor.id()); }
     @PatchMapping("/{session}")
     Map<String,Object> close(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.close(channel,actor.id(),session); }
     @GetMapping("/{session}/characters")

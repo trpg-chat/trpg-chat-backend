@@ -43,6 +43,22 @@ class PersonalCharactersTest {
     }
 
     @Test
+    void boundsCocPortraitSeparatelyAndRejectsOtherDataUrls() {
+        byte[] jpeg = new byte[5000];
+        jpeg[0] = jpeg[4998] = (byte) 0xff;
+        jpeg[1] = (byte) 0xd8;
+        jpeg[4999] = (byte) 0xd9;
+        String portrait = "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(jpeg);
+        var data = json.createObjectNode().put("portrait", portrait);
+        assertEquals(portrait, PersonalCharacters.validateData(data, true).get("portrait"));
+        assertInvalid(() -> PersonalCharacters.validateData(data));
+        data.put("portrait", portrait.replace("image/jpeg", "image/svg+xml"));
+        assertInvalid(() -> PersonalCharacters.validateData(data, true));
+        data.put("portrait", "data:image/jpeg;base64,AAAA");
+        assertInvalid(() -> PersonalCharacters.validateData(data, true));
+    }
+
+    @Test
     void rejectsTypedValuesAndUnsafeKeysRatherThanCoercingThem() throws Exception {
         for (String body : List.of("[]", "null", "{\"strength\":50}", "{\"strength\":true}",
                 "{\"strength\":null}", "{\"strength\":{}}", "{\"strength\":[]}",
