@@ -100,14 +100,34 @@ class Accounts implements ApplicationRunner {
         return null;
     }
 
-    record Identity(long id, boolean platformAdmin) {}
+    boolean bootstrapAdmin(String email) {
+        return email != null && !adminEmail.isBlank() && email.equals(Input.email(adminEmail));
+    }
+
+    String encodePassword(String password) {
+        return passwords.encode(Input.password(password));
+    }
+
+    // Callers hold the user's row lock so a concurrent login cannot survive revocation.
+    void revokeSessions(long userId) {
+        db.update("DELETE FROM password_resets WHERE user_id=?", userId);
+        db.update("DELETE FROM sessions WHERE user_id=?", userId);
+        events.publishEvent(new Rooms.AccessChanged());
+    }
+
+    record Identity(long id, boolean platformAdmin, String sessionHash) {}
 
     Optional<Identity> authenticate(String token) {
         if (token == null || token.length() != 43) return Optional.empty();
+        return authenticateSession(hash(token));
+    }
+
+    Optional<Identity> authenticateSession(String sessionHash) {
         return db.find("""
                 SELECT u.id,u.platform_admin FROM sessions s JOIN users u ON u.id=s.user_id
                 WHERE s.token_hash=? AND s.expires_at>now() AND NOT u.banned
-                """, hash(token)).map(user -> new Identity((long) user.get("id"), (boolean) user.get("platformAdmin")));
+                """, sessionHash).map(user -> new Identity((long) user.get("id"), (boolean) user.get("platformAdmin"),
+                sessionHash));
     }
 
     @Transactional
@@ -208,12 +228,14 @@ class Accounts implements ApplicationRunner {
     void sendReset(String email) {
         JavaMailSender sender = mail.getIfAvailable();
         if (sender == null) throw new ApiException(503, "密码重置邮件服务尚未配置");
-        db.find("SELECT id FROM users WHERE email=? AND NOT banned", email).ifPresent(user -> {
-            String token = randomToken();
-            db.update("""
-                    INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES (?,?,now()+interval '30 minutes')
-                    ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at
-                    """, hash(token), user.get("id"));
+        String token = randomToken();
+        int issued = db.update("""
+                INSERT INTO password_resets(token_hash,user_id,expires_at)
+                SELECT ?,id,now()+interval '30 minutes'
+                FROM (SELECT id FROM users WHERE email=? AND NOT banned FOR SHARE) AS account
+                ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at
+                """, hash(token), email);
+        if (issued > 0) {
             var message = new SimpleMailMessage();
             message.setFrom(from);
             message.setTo(email);
@@ -224,7 +246,7 @@ class Accounts implements ApplicationRunner {
             } catch (MailException error) {
                 LoggerFactory.getLogger(Accounts.class).warn("Password reset email could not be delivered");
             }
-        });
+        }
     }
 
     @Transactional
@@ -239,8 +261,7 @@ class Accounts implements ApplicationRunner {
             throw ApiException.invalid("重置链接已失效");
         }
         db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), userId);
-        db.update("DELETE FROM sessions WHERE user_id=?", userId);
-        events.publishEvent(new Rooms.AccessChanged());
+        revokeSessions(userId);
     }
 }
 
