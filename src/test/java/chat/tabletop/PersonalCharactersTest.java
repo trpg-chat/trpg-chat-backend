@@ -118,6 +118,25 @@ class PersonalCharactersTest {
     }
 
     @Test
+    void validatesConfiguredInterestBudgetAndBuiltInAllocations() {
+        var data = new java.util.HashMap<>(Map.of(
+                "int", "5", "spot_hidden", "45", "library_use", "23",
+                CocCustomSkills.INTEREST_BUDGET, "25", CocCustomSkills.PRESET_INTEREST, "2",
+                CocCustomSkills.INTEREST_ALLOCATIONS, "{\"spot_hidden\":20,\"library_use\":3}"));
+        CocCustomSkills.validate(data);
+        data.put(CocCustomSkills.INTEREST_BUDGET, "24");
+        assertInvalid(() -> CocCustomSkills.validate(data));
+        data.remove(CocCustomSkills.INTEREST_BUDGET);
+        assertInvalid(() -> CocCustomSkills.validate(data));
+        data.put("int", "20");
+        CocCustomSkills.validate(data);
+        data.put("spot_hidden", "19");
+        assertInvalid(() -> CocCustomSkills.validate(data));
+        data.put(CocCustomSkills.INTEREST_ALLOCATIONS, "{\"credit_rating\":1}");
+        assertInvalid(() -> CocCustomSkills.validate(data));
+    }
+
+    @Test
     void structuredAndLegacyCocSkillsBothRemainAvailableForChecks() {
         var data = json.createObjectNode()
                 .put("additional_skills", "纸张鉴定30%")

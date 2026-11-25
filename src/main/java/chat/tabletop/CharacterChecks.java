@@ -82,6 +82,12 @@ final class CharacterChecks {
 
     private CharacterChecks() {}
 
+    static boolean allowsCocInterest(String key) {
+        if ("dodge".equals(key) || "language_own".equals(key)) return true;
+        return !"cthulhu_mythos".equals(key) && !"credit_rating".equals(key)
+                && COC_SKILLS.stream().anyMatch(skill -> skill.key().equals(key));
+    }
+
     static Preview preview(Context context) {
         var checks = new ArrayList<Check>();
         if ("COC7".equals(context.system())) addCocChecks(context, checks);

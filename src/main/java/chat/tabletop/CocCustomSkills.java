@@ -12,6 +12,8 @@ import java.util.regex.Pattern;
 final class CocCustomSkills {
     static final String FIELD = "coc_custom_skills";
     static final String PRESET_INTEREST = "coc_preset_interest";
+    static final String INTEREST_BUDGET = "coc_interest_budget";
+    static final String INTEREST_ALLOCATIONS = "coc_interest_allocations";
     private static final Pattern ID = Pattern.compile("[a-z0-9]{1,36}");
     private static final Pattern LINE_BREAK = Pattern.compile("\\R");
     private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -61,13 +63,55 @@ final class CocCustomSkills {
     }
 
     static void validate(Map<String, String> data) {
-        int spent = read(data.get(FIELD)).stream().mapToInt(Skill::interest).sum();
+        int spent = read(data.get(FIELD)).stream().mapToInt(Skill::interest).sum() + allocatedInterest(data);
         long preset = points(data.get(PRESET_INTEREST));
+        String configured = data.get(INTEREST_BUDGET);
+        if (configured != null && !configured.isBlank()) {
+            long budget = parseBudget(configured);
+            if (spent > budget || preset > budget - spent) {
+                throw ApiException.invalid("个人兴趣加点超过配置的可用总额");
+            }
+            return;
+        }
         long intelligence = points(data.get("int"));
         long requiredIntelligence = preset / 2 + (preset % 2 + spent + 1) / 2;
         if (spent > 0 && requiredIntelligence > intelligence) {
             throw ApiException.invalid("个人兴趣加点超过智力 × 2 的可用总额");
         }
+    }
+
+    private static int allocatedInterest(Map<String, String> data) {
+        String serialized = data.get(INTEREST_ALLOCATIONS);
+        if (serialized == null || serialized.isBlank()) return 0;
+        try {
+            var allocations = JSON.reader().with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(serialized);
+            if (allocations != null && allocations.isObject()) {
+                int total = 0;
+                for (var allocation : allocations.properties()) {
+                    String key = allocation.getKey();
+                    var amount = allocation.getValue();
+                    if (!CharacterChecks.allowsCocInterest(key) || !amount.isIntegralNumber() || !amount.canConvertToInt()
+                            || amount.intValue() < 1 || amount.intValue() > 999 || amount.intValue() > points(data.get(key))) {
+                        throw ApiException.invalid("请检查个人兴趣点的技能和加点数值");
+                    }
+                    total += amount.intValue();
+                }
+                return total;
+            }
+        } catch (JsonProcessingException invalid) {
+            throw ApiException.invalid("个人兴趣点分配格式无效");
+        }
+        throw ApiException.invalid("个人兴趣点分配格式无效");
+    }
+
+    private static long parseBudget(String input) {
+        try {
+            long budget = Long.parseLong(input.strip());
+            if (budget >= 0) return budget;
+        } catch (NumberFormatException invalid) {
+            throw ApiException.invalid("个人兴趣点总额须为非负整数");
+        }
+        throw ApiException.invalid("个人兴趣点总额须为非负整数");
     }
 
     private static long points(String value) {
