@@ -114,6 +114,9 @@ final class CharacterChecks {
             String label = match.group(1).strip().replaceFirst("[：:]+$", "").strip();
             if (!label.isEmpty()) add(checks, "extra" + line, label, "cocSkill", Integer.parseInt(match.group(2)));
         }
+        for (var skill : CocCustomSkills.read(card.path(CocCustomSkills.FIELD).asText())) {
+            add(checks, "custom" + skill.id(), skill.name(), "cocSkill", skill.total());
+        }
     }
 
     private static void addDndChecks(Context context, List<Check> checks) {

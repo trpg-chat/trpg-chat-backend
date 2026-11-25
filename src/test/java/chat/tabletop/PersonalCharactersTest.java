@@ -105,6 +105,31 @@ class PersonalCharactersTest {
         assertEquals(0, db.updateCalls);
     }
 
+    @Test
+    void validatesCustomSkillTotalsAndReservesInterestSpentByPreset() {
+        String custom = """
+                [{"id":"a1","name":"古籍修复","base":5,"occupation":50,"interest":10,"career":true}]
+                """;
+        CocCustomSkills.validate(Map.of("int", "75", CocCustomSkills.PRESET_INTEREST, "140", CocCustomSkills.FIELD, custom));
+        assertInvalid(() -> CocCustomSkills.validate(Map.of("int", "75", CocCustomSkills.PRESET_INTEREST, "141", CocCustomSkills.FIELD, custom)));
+        assertInvalid(() -> CocCustomSkills.validate(Map.of(CocCustomSkills.FIELD, custom)));
+        assertInvalid(() -> CocCustomSkills.read(custom.replace("true", "false")));
+        assertEquals(65, CocCustomSkills.read(custom).getFirst().total());
+    }
+
+    @Test
+    void structuredAndLegacyCocSkillsBothRemainAvailableForChecks() {
+        var data = json.createObjectNode()
+                .put("additional_skills", "纸张鉴定30%")
+                .put(CocCustomSkills.FIELD, """
+                        [{"id":"a1","name":"古籍修复","base":5,"occupation":50,"interest":10,"career":true}]
+                        """);
+        var checks = CharacterChecks.preview(new CharacterChecks.Context("沈知秋", "COC7", 1, 1,
+                data, json.createObjectNode())).checks();
+        assertTrue(checks.stream().anyMatch(check -> check.id().equals("customa1") && check.value() == 65));
+        assertTrue(checks.stream().anyMatch(check -> check.label().equals("纸张鉴定") && check.value() == 30));
+    }
+
     private static void assertInvalid(org.junit.jupiter.api.function.Executable action) {
         assertEquals(400, assertThrows(ApiException.class, action).status);
     }
