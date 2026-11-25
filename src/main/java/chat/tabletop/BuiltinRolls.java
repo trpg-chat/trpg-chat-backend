@@ -53,6 +53,12 @@ final class BuiltinRolls {
                 "Fate Core", "4dF 检定 · 目标 " + target, outcome + " · 差值 " + signed(shifts));
     }
 
+    static RuleDice percentile(int target) {
+        int result = RANDOM.nextInt(100) + 1;
+        return new RuleDice("d100 ≤ " + target, String.valueOf(result), result, "克苏鲁的呼唤 7版",
+                "百分骰", (result <= target ? "成功" : "失败") + " · 目标 " + target);
+    }
+
     private static RuleDice coc(String[] parts, IntUnaryOperator roller) {
         if (parts.length < 2 || parts.length > 4) throw invalid();
         int skill = number(parts[1], 0, 999);

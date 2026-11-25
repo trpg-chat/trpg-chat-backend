@@ -25,7 +25,8 @@ class Campaigns {
 
     record State(Map<String,Object> host, List<Map<String,Object>> admins, boolean audienceAllowed,
                  boolean started, String myRole, String myStatus, boolean canManage, boolean canAssignAdmins,
-                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements, boolean playSessionsEnabled) {}
+                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements, boolean playSessionsEnabled,
+                 boolean characterChecksEnabled) {}
 
     Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
         if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
@@ -81,7 +82,7 @@ class Campaigns {
                 WHERE p.channel_id=? AND NOT u.banned ORDER BY p.status,u.name,u.id
                 """, channel) : List.<Map<String,Object>>of();
         return new State(host, admins, (boolean) scope.get("audienceAllowed"), (boolean) scope.get("started"),
-                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true);
+                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true, true);
     }
 
     @Transactional

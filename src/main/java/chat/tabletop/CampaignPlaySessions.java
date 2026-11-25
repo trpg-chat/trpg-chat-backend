@@ -93,6 +93,32 @@ class CampaignPlaySessions {
         return decode(db.one("SELECT " + CHARACTER + " FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id WHERE p.session_id=? AND p.channel_id=? AND p.character_id=? AND p.owner_id=?", session, channel, character, actor));
     }
 
+    @Transactional(readOnly=true)
+    CharacterChecks.Preview checkPreview(long channel, long actor, long session, long character) {
+        return CharacterChecks.preview(checkContext(channel, actor, session, character));
+    }
+
+    // Sends already hold the same server lock as session edits and role changes.
+    CharacterChecks.Context checkContext(long channel, long actor, long session, long character) {
+        scope(channel, actor, false, false);
+        var row = db.one("""
+                SELECT s.ended_at,c.name,c.system_key AS system,c.revision AS card_revision,c.sheet_data::text AS data,
+                       p.revision AS state_revision,p.state_values::text AS values
+                FROM campaign_play_sessions s
+                JOIN campaign_play_characters p ON p.session_id=s.id AND p.channel_id=s.channel_id
+                JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id
+                WHERE s.channel_id=? AND s.id=? AND p.character_id=? AND p.owner_id=?
+                """, channel, session, character, actor);
+        if (row.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能使用角色检定");
+        try {
+            return new CharacterChecks.Context((String) row.get("name"), (String) row.get("system"),
+                    (int) row.get("cardRevision"), (int) row.get("stateRevision"),
+                    json.readTree((String) row.get("data")), json.readTree((String) row.get("values")));
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
     static Set<String> runtimeKeys(String system) {
         return "COC7".equals(system) ? COC : "DND2024".equals(system) ? DND : Set.of();
     }
@@ -138,6 +164,11 @@ class CampaignPlaySessionsController {
     Map<String,Object> close(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.close(channel,actor.id(),session); }
     @GetMapping("/{session}/characters")
     List<Map<String,Object>> characters(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.characters(channel,actor.id(),session); }
+    @GetMapping("/{session}/characters/{character}/checks")
+    CharacterChecks.Preview checks(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session,
+                                   @PathVariable long character) {
+        return sessions.checkPreview(channel, actor.id(), session, character);
+    }
     @PutMapping("/{session}/characters/{character}")
     Map<String,Object> save(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session,@PathVariable long character,@RequestBody JsonNode input) { return sessions.save(channel,actor.id(),session,character,input); }
 }

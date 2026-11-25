@@ -40,12 +40,15 @@ class Messages {
     private final Permissions permissions;
     private final ApplicationEventPublisher events;
     private final RuleChecks ruleChecks;
+    private final CampaignPlaySessions playSessions;
 
-    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, RuleChecks ruleChecks) {
+    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, RuleChecks ruleChecks,
+             CampaignPlaySessions playSessions) {
         this.db = db;
         this.permissions = permissions;
         this.events = events;
         this.ruleChecks = ruleChecks;
+        this.playSessions = playSessions;
     }
 
     @Transactional(readOnly = true)
@@ -68,11 +71,22 @@ class Messages {
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
         }
         var roll = roll((long) room.get("serverId"), body);
+        return insert(channel, user, roll == null ? body : roll.body(), replyTo, roll);
+    }
+
+    @Transactional
+    Map<String, Object> sendCharacterCheck(long channel, long user, long session, long character, CharacterChecks.Request request) {
+        permissions.lockChannel(channel, user, SEND_MESSAGES);
+        var roll = CharacterChecks.roll(playSessions.checkContext(channel, user, session, character), request);
+        return insert(channel, user, roll.body(), null, roll);
+    }
+
+    private Map<String, Object> insert(long channel, long user, String body, Long replyTo, RuleDice roll) {
         long id = (long) db.one("""
                 INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total,
                                      dice_rule_name,dice_check_name,dice_outcome)
                 VALUES (?,?,?,?,?,string_to_array(?, ',')::integer[],?,?,?,?) RETURNING id
-                """, channel, user, roll == null ? body : roll.body(), replyTo,
+                """, channel, user, body, replyTo,
                 roll == null ? null : roll.formula(), roll == null ? null : roll.rolls(),
                 roll == null ? null : roll.total(), roll == null ? null : roll.ruleName(),
                 roll == null ? null : roll.checkName(), roll == null ? null : roll.outcome()).get("id");
@@ -199,6 +213,13 @@ class MessagesController {
     Map<String, Object> send(Accounts.Identity actor, @PathVariable long id, @RequestBody Text body) {
         redis.limit("message", Long.toString(actor.id()), 40, 10);
         return messages.send(id, actor.id(), body.body(), body.replyToId());
+    }
+
+    @PostMapping("/channels/{id}/campaign/play-sessions/{session}/characters/{character}/checks")
+    Map<String, Object> characterCheck(Accounts.Identity actor, @PathVariable long id, @PathVariable long session,
+                                       @PathVariable long character, @RequestBody CharacterChecks.Request request) {
+        redis.limit("message", Long.toString(actor.id()), 40, 10);
+        return messages.sendCharacterCheck(id, actor.id(), session, character, request);
     }
 
     @PutMapping("/channels/{id}/read")
