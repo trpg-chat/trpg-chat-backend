@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -16,25 +18,33 @@ class Campaigns {
     private final Database db;
     private final Permissions permissions;
     private final ApplicationEventPublisher events;
+    private final Tabletop tabletop;
 
-    Campaigns(Database db, Permissions permissions, ApplicationEventPublisher events) {
+    Campaigns(Database db, Permissions permissions, ApplicationEventPublisher events, Tabletop tabletop) {
         this.db = db;
         this.permissions = permissions;
         this.events = events;
+        this.tabletop = tabletop;
     }
+
+    record RoomInfo(String description, String schedule, String format, boolean beginnerFriendly) {}
 
     record State(Map<String,Object> host, List<Map<String,Object>> admins, boolean audienceAllowed,
                  boolean started, String myRole, String myStatus, boolean canManage, boolean canAssignAdmins,
-                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements) {}
+                 List<Map<String,Object>> participants, List<Map<String,Object>> announcements, boolean playSessionsEnabled,
+                 boolean characterChecksEnabled, String ruleSystem, boolean canEditInfo, RoomInfo roomInfo,
+                 List<Map<String,Object>> roster, List<String> toolPanels, boolean characterBindingsEnabled) {}
 
-    private Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
+    Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
         if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
         var room = db.one("""
-                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,
+                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,cs.rule_system,pc.id AS public_campaign_id,
+                  cs.room_description,cs.room_schedule,cs.room_format,cs.room_beginner_friendly,
                   EXISTS(SELECT FROM campaign_admins a WHERE a.channel_id=c.id AND a.user_id=m.user_id) AS campaign_admin
                 FROM channels c JOIN servers s ON s.id=c.server_id
                 JOIN members m ON m.server_id=c.server_id AND m.user_id=?
                 JOIN users u ON u.id=m.user_id JOIN campaign_sessions cs ON cs.channel_id=c.id
+                LEFT JOIN public_campaigns pc ON pc.channel_id=c.id
                 WHERE c.id=? AND c.kind='TABLETOP' AND NOT c.archived AND NOT s.disabled AND NOT u.banned
                 """, actor, channel);
         if (lock) {
@@ -49,7 +59,7 @@ class Campaigns {
         return "OWNER".equals(scope.get("role")) || Long.valueOf(actor).equals(scope.get("hostId"));
     }
 
-    private boolean canManage(Map<String,Object> scope, long actor) {
+    boolean canManage(Map<String,Object> scope, long actor) {
         return canAssign(scope, actor) || Boolean.TRUE.equals(scope.get("campaignAdmin"));
     }
 
@@ -65,7 +75,8 @@ class Campaigns {
     }
 
     private State readState(long channel, long actor, Map<String,Object> scope) {
-        boolean assign = canAssign(scope, actor);
+        boolean serverCampaign = scope.get("publicCampaignId") == null;
+        boolean assign = canAssign(scope, actor) && serverCampaign;
         boolean manage = canManage(scope, actor);
         var participant = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
         String status = participant.map(row -> (String) row.get("status")).orElse(null);
@@ -80,18 +91,38 @@ class Campaigns {
                 SELECT u.id,u.name,p.status FROM campaign_participants p JOIN users u ON u.id=p.user_id
                 WHERE p.channel_id=? AND NOT u.banned ORDER BY p.status,u.name,u.id
                 """, channel) : List.<Map<String,Object>>of();
+        var roster = db.rows("""
+                SELECT u.id,u.name,u.avatar_url,
+                    CASE WHEN u.id=cs.host_id THEN 'HOST'
+                         WHEN m.role='OWNER' OR a.user_id IS NOT NULL THEN 'ADMIN'
+                         WHEN p.status='PLAYER' THEN 'PLAYER' ELSE 'AUDIENCE' END AS role
+                FROM campaign_sessions cs JOIN channels c ON c.id=cs.channel_id
+                JOIN members m ON m.server_id=c.server_id
+                JOIN users u ON u.id=m.user_id
+                LEFT JOIN campaign_admins a ON a.channel_id=cs.channel_id AND a.user_id=u.id
+                LEFT JOIN campaign_participants p ON p.channel_id=cs.channel_id AND p.user_id=u.id
+                WHERE cs.channel_id=? AND NOT u.banned AND 'VIEW_CHANNEL'=ANY(trpg_channel_permissions(cs.channel_id,u.id))
+                ORDER BY u.name,u.id
+                """, channel);
+        RoomInfo roomInfo = serverCampaign ? new RoomInfo((String) scope.get("roomDescription"), (String) scope.get("roomSchedule"),
+                (String) scope.get("roomFormat"), (boolean) scope.get("roomBeginnerFriendly")) : null;
         return new State(host, admins, (boolean) scope.get("audienceAllowed"), (boolean) scope.get("started"),
-                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel));
+                role, "PLAYER".equals(status) ? null : status, manage, assign, participants, notices(channel), true, true,
+                (String) scope.get("ruleSystem"), assign, roomInfo, roster, tabletop.settings(channel).panels(), true);
     }
 
     @Transactional
     State update(long channel, long actor, JsonNode body) {
         var scope = manage(channel, actor);
         if (!body.isObject() || !body.has("hostId") && !body.has("adminIds")
-                && !body.has("audienceAllowed") && !body.has("started")) {
+                && !body.has("audienceAllowed") && !body.has("started") && !body.has("ruleSystem")
+                && !body.has("roomInfo") && !body.has("title")) {
             throw ApiException.invalid("请选择要更新的跑团设置");
         }
-        if ((body.has("hostId") || body.has("adminIds")) && !canAssign(scope, actor)) throw ApiException.forbidden();
+        if ((body.has("hostId") || body.has("adminIds") || body.has("roomInfo") || body.has("ruleSystem") || body.has("title"))
+                && !canAssign(scope, actor)) throw ApiException.forbidden();
+        if (scope.get("publicCampaignId") != null && (body.has("hostId") || body.has("adminIds")
+                || body.has("audienceAllowed") || body.has("ruleSystem") || body.has("roomInfo") || body.has("title"))) throw ApiException.forbidden();
         long server = (long) scope.get("serverId");
         if (body.has("hostId")) {
             long target = userId(body.get("hostId"));
@@ -116,6 +147,27 @@ class Campaigns {
             db.update("UPDATE channels SET private_channel=? WHERE id=?", !allowed, channel);
         }
         if (body.has("started")) db.update("UPDATE campaign_sessions SET started=? WHERE channel_id=?", bool(body.get("started")), channel);
+        if (body.has("title")) db.update("UPDATE channels SET name=? WHERE id=?", Input.required(body.get("title").textValue(), 60, "团名"), channel);
+        if (body.has("roomInfo")) {
+            RoomInfo roomInfo = roomInfo(body.get("roomInfo"));
+            db.update("UPDATE campaign_sessions SET room_description=?,room_schedule=?,room_format=?,room_beginner_friendly=? WHERE channel_id=?",
+                    roomInfo.description(), roomInfo.schedule(), roomInfo.format(), roomInfo.beginnerFriendly(), channel);
+        }
+        if (body.has("ruleSystem")) {
+            JsonNode value = body.get("ruleSystem");
+            String ruleSystem = value.isNull() ? null : value.textValue();
+            if (!value.isNull() && !"COC7".equals(ruleSystem) && !"DND2024".equals(ruleSystem)) {
+                throw ApiException.invalid("跑团规则仅支持 CoC 第七版和 D&D 2024");
+            }
+            if (!Objects.equals(scope.get("ruleSystem"), ruleSystem)) {
+                db.update("UPDATE campaign_sessions SET rule_system=? WHERE channel_id=?", ruleSystem, channel);
+                db.update("""
+                        UPDATE campaign_play_characters p SET active_for_checks=false
+                        FROM campaign_play_sessions s WHERE s.id=p.session_id AND s.channel_id=p.channel_id
+                          AND p.channel_id=? AND s.ended_at IS NULL AND p.active_for_checks
+                        """, channel);
+            }
+        }
         changed(channel, server);
         // A transferring host can lose access immediately; return the committed settings without reauthorizing.
         return readState(channel, actor, scope(channel, actor, false, false));
@@ -124,6 +176,7 @@ class Campaigns {
     @Transactional
     State apply(long channel, long actor) {
         var scope = scope(channel, actor, true, true);
+        requireLegacyRecruitment(scope);
         if (canManage(scope, actor)) throw ApiException.invalid("主持人和管理员无需申请玩家");
         var current = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
         if (current.isPresent() && !"APPLIED".equals(current.get().get("status"))) throw ApiException.invalid("你已是玩家或已有待处理邀请");
@@ -138,6 +191,7 @@ class Campaigns {
     @Transactional
     State player(long channel, long actor, long target, String action) {
         var scope = manage(channel, actor);
+        requireLegacyRecruitment(scope);
         long server = (long) scope.get("serverId");
         member(server, target);
         if (Long.valueOf(target).equals(scope.get("hostId")) || db.find("SELECT user_id FROM campaign_admins WHERE channel_id=? AND user_id=?", channel, target).isPresent()) {
@@ -164,6 +218,7 @@ class Campaigns {
     void respond(long channel, long actor, boolean accept) {
         // Invitation holders must be able to respond before private-channel VIEW is granted.
         var scope = scope(channel, actor, true, false);
+        requireLegacyRecruitment(scope);
         int updated = accept
                 ? db.update("UPDATE campaign_participants SET status='PLAYER' WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor)
                 : db.update("DELETE FROM campaign_participants WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor);
@@ -239,9 +294,31 @@ class Campaigns {
         db.one("SELECT m.user_id FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=? AND m.user_id=? AND NOT u.banned", server, user);
     }
 
+    private static void requireLegacyRecruitment(Map<String,Object> scope) {
+        if (scope.get("publicCampaignId") != null) throw ApiException.forbidden();
+    }
+
     private static long userId(JsonNode value) {
         if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() <= 0) throw ApiException.invalid("请选择有效的成员");
         return value.longValue();
+    }
+
+    private static RoomInfo roomInfo(JsonNode value) {
+        if (!value.isObject() || !value.has("format") || !value.has("beginnerFriendly")) {
+            throw ApiException.invalid("请填写跑团信息");
+        }
+        JsonNode format = value.get("format");
+        String formatName = format.textValue();
+        if (!format.isNull() && (!format.isTextual() || !Set.of("ONE_SHOT", "SHORT", "LONG").contains(formatName))) {
+            throw ApiException.invalid("请选择有效的团型");
+        }
+        return new RoomInfo(infoText(value.get("description"), 500, "模组简介"), infoText(value.get("schedule"), 60, "开团时间"),
+                formatName, bool(value.get("beginnerFriendly")));
+    }
+
+    private static String infoText(JsonNode value, int limit, String field) {
+        if (value == null || !value.isTextual()) throw ApiException.invalid(field + "须为文本");
+        return value.textValue().isBlank() ? "" : Input.required(value.textValue(), limit, field);
     }
 
     private static boolean bool(JsonNode value) {

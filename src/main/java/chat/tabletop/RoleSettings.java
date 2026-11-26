@@ -84,6 +84,7 @@ class RoleSettings {
     Role create(long server, long user, RoleInput input) {
         var actor = permissions.lockServer(server, user);
         actor.require(MANAGE_ROLES);
+        permissions.requireRegularServer(server);
         var grants = validated(input.permissions(), ALL);
         if (!canDelegate(actor, grants)) throw ApiException.forbidden();
         long count = (long) db.one("SELECT count(*) AS count FROM server_roles WHERE server_id=? AND builtin_key IS NULL",
@@ -100,6 +101,7 @@ class RoleSettings {
     Role edit(long server, long user, long roleId, RoleInput input) {
         var actor = permissions.lockServer(server, user);
         actor.require(MANAGE_ROLES);
+        permissions.requireRegularServer(server);
         var role = role(actor, roleId);
         var grants = validated(input.permissions(), ALL);
         if (!role.editable() || !canDelegate(actor, grants)) throw ApiException.forbidden();
@@ -114,6 +116,7 @@ class RoleSettings {
     void delete(long server, long user, long roleId) {
         var actor = permissions.lockServer(server, user);
         actor.require(MANAGE_ROLES);
+        permissions.requireRegularServer(server);
         var role = role(actor, roleId);
         if (role.builtin() || !role.editable()) throw ApiException.forbidden();
         db.update("DELETE FROM server_roles WHERE id=?", roleId);
@@ -124,6 +127,7 @@ class RoleSettings {
     void assign(long server, long user, long target, MemberRoles input) {
         var actor = permissions.lockServer(server, user);
         actor.require(MANAGE_ROLES);
+        permissions.requireRegularServer(server);
         String baseRole = permissions.memberRole(server, target);
         if (!permissions.canManageMember(actor, target, baseRole)) throw ApiException.forbidden();
         if (input.roleIds() == null || input.roleIds().size() > MAX_ROLES
@@ -183,6 +187,7 @@ class RoleSettings {
     @Transactional
     ScopeRoles setOverrides(Scope scope, long scopeId, long user, OverrideUpdate input) {
         var actor = scopeActor(scope, scopeId, user, true);
+        permissions.requireRegularServer(actor.server());
         var grants = scopeGrants(scope, scopeId, actor);
         if (input.overrides() == null) {
             throw ApiException.invalid("角色覆盖规则无效");

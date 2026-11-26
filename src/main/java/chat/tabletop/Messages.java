@@ -18,7 +18,10 @@ class Messages {
               original.deleted AS reply_deleted, author.name AS reply_author_name,
               CASE WHEN NOT m.deleted THEN m.dice_formula END AS dice_formula,
               CASE WHEN NOT m.deleted THEN array_to_string(m.dice_rolls, ',') END AS dice_rolls,
-              CASE WHEN NOT m.deleted THEN m.dice_total END AS dice_total
+              CASE WHEN NOT m.deleted THEN m.dice_total END AS dice_total,
+              CASE WHEN NOT m.deleted THEN m.dice_rule_name END AS dice_rule_name,
+              CASE WHEN NOT m.deleted THEN m.dice_check_name END AS dice_check_name,
+              CASE WHEN NOT m.deleted THEN m.dice_outcome END AS dice_outcome
             FROM messages m JOIN users u ON u.id=m.author_id
             LEFT JOIN messages original ON original.id=m.reply_to_id
             LEFT JOIN users author ON author.id=original.author_id
@@ -36,11 +39,13 @@ class Messages {
     private final Database db;
     private final Permissions permissions;
     private final ApplicationEventPublisher events;
+    private final CampaignPlaySessions playSessions;
 
-    Messages(Database db, Permissions permissions, ApplicationEventPublisher events) {
+    Messages(Database db, Permissions permissions, ApplicationEventPublisher events, CampaignPlaySessions playSessions) {
         this.db = db;
         this.permissions = permissions;
         this.events = events;
+        this.playSessions = playSessions;
     }
 
     @Transactional(readOnly = true)
@@ -57,19 +62,56 @@ class Messages {
     @Transactional
     Map<String, Object> send(long channel, long user, String text, Long replyTo) {
         String body = Input.required(text, 4000, "消息");
-        var roll = DiceRoll.parse(body);
-        permissions.lockChannel(channel, user, SEND_MESSAGES);
+        var room = permissions.lockChannel(channel, user, SEND_MESSAGES);
         if (replyTo != null) {
             db.find("SELECT id FROM messages WHERE id=? AND channel_id=? AND NOT deleted", replyTo, channel)
                     .orElseThrow(() -> ApiException.invalid("原消息已删除或不在当前频道"));
         }
+        var roll = roll(channel, user, "TABLETOP".equals(room.get("kind")), body);
+        return insert(channel, user, roll == null ? body : roll.dice().body(), replyTo, roll);
+    }
+
+    @Transactional
+    Map<String, Object> sendCharacterCheck(long channel, long user, long session, long character, CharacterChecks.Request request) {
+        permissions.lockChannel(channel, user, SEND_MESSAGES);
+        var check = playSessions.rollCharacter(channel, user, session, character, request);
+        var roll = new MessageRoll(check.result().dice(), check);
+        return insert(channel, user, roll.dice().body(), null, roll);
+    }
+
+    private record MessageRoll(RuleDice dice, CampaignPlaySessions.CheckRoll linked) {}
+
+    private Map<String, Object> insert(long channel, long user, String body, Long replyTo, MessageRoll result) {
+        RuleDice roll = result == null ? null : result.dice();
         long id = (long) db.one("""
-                INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total)
-                VALUES (?,?,?,?,?,string_to_array(?, ',')::integer[],?) RETURNING id
-                """, channel, user, roll == null ? body : roll.body(), replyTo,
+                INSERT INTO messages(channel_id,author_id,body,reply_to_id,dice_formula,dice_rolls,dice_total,
+                                     dice_rule_name,dice_check_name,dice_outcome)
+                VALUES (?,?,?,?,?,string_to_array(?, ',')::integer[],?,?,?,?) RETURNING id
+                """, channel, user, body, replyTo,
                 roll == null ? null : roll.formula(), roll == null ? null : roll.rolls(),
-                roll == null ? null : roll.total()).get("id");
+                roll == null ? null : roll.total(), roll == null ? null : roll.ruleName(),
+                roll == null ? null : roll.checkName(), roll == null ? null : roll.outcome()).get("id");
+        if (result != null) playSessions.recordSuccess(channel, user, result.linked(), id);
         return publish(id);
+    }
+
+    private MessageRoll roll(long channel, long actor, boolean campaign, String body) {
+        String expression = DiceRoll.commandExpression(body);
+        if (expression == null) return null;
+        expression = expression.strip();
+        if (expression.isEmpty()) throw ApiException.invalid("请在 /roll 后输入骰式或检定名称，例如 /roll d20 或 /roll 幸运");
+        String first = expression.split("(?U)\\s+", 2)[0];
+        if ("rule".equalsIgnoreCase(first)) throw ApiException.invalid("服务器自定义检定已停用");
+        boolean explicitCard = "card".equalsIgnoreCase(first);
+        if (explicitCard || CharacterChecks.startsWithHan(expression)) {
+            if (!campaign) throw ApiException.invalid("按名称掷骰需要在已指定规则的跑团频道进行");
+            String check = explicitCard ? expression.substring(first.length()).strip() : expression;
+            if (check.isEmpty()) throw ApiException.invalid("请在 /roll card 后输入检定名称或标识");
+            var linked = playSessions.rollNamedLinked(channel, actor, check);
+            return new MessageRoll(linked.result().dice(), linked);
+        }
+        var builtin = BuiltinRolls.parse(expression);
+        return new MessageRoll(builtin == null ? RuleDice.plain(DiceRoll.parseExpression(expression)) : builtin, null);
     }
 
     @Transactional
@@ -184,6 +226,13 @@ class MessagesController {
     Map<String, Object> send(Accounts.Identity actor, @PathVariable long id, @RequestBody Text body) {
         redis.limit("message", Long.toString(actor.id()), 40, 10);
         return messages.send(id, actor.id(), body.body(), body.replyToId());
+    }
+
+    @PostMapping("/channels/{id}/campaign/play-sessions/{session}/characters/{character}/checks")
+    Map<String, Object> characterCheck(Accounts.Identity actor, @PathVariable long id, @PathVariable long session,
+                                       @PathVariable long character, @RequestBody CharacterChecks.Request request) {
+        redis.limit("message", Long.toString(actor.id()), 40, 10);
+        return messages.sendCharacterCheck(id, actor.id(), session, character, request);
     }
 
     @PutMapping("/channels/{id}/read")

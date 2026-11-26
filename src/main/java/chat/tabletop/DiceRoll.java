@@ -1,21 +1,29 @@
 package chat.tabletop;
 
 import java.security.SecureRandom;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 record DiceRoll(String formula, String rolls, int total) {
-    private static final Pattern COMMAND = Pattern.compile("/roll(?:\\s+|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMMAND = Pattern.compile("/roll(?:\\s+|$)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS);
     private static final Pattern FORMULA = Pattern.compile("([0-9]{0,3})d([0-9]{1,5})(?:\\s*([+-])\\s*([0-9]{1,7}))?",
             Pattern.CASE_INSENSITIVE);
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    static DiceRoll parse(String body) {
+    static String commandExpression(String body) {
         var command = COMMAND.matcher(body);
-        if (!command.lookingAt()) return null;
+        return command.lookingAt() ? body.substring(command.end()) : null;
+    }
 
-        var expression = FORMULA.matcher(body.substring(command.end()));
-        if (!expression.matches()) throw invalid();
+    static DiceRoll parseExpression(String text) {
+        var expression = FORMULA.matcher(text);
+        if (!expression.matches()) {
+            String formula = text.toLowerCase(Locale.ROOT);
+            if (formula.contains("modifier")) throw ApiException.invalid("普通掷骰请直接填写数值修正");
+            var calculated = DiceExpression.roll(formula, 0);
+            return new DiceRoll(formula, calculated.rolls(), calculated.total());
+        }
         int count = expression.group(1).isEmpty() ? 1 : Integer.parseInt(expression.group(1));
         int sides = Integer.parseInt(expression.group(2));
         int modifier = expression.group(4) == null ? 0 : Integer.parseInt(expression.group(4));
@@ -28,10 +36,6 @@ record DiceRoll(String formula, String rolls, int total) {
         if (modifier > 0) formula += "+" + modifier;
         if (modifier < 0) formula += modifier;
         return new DiceRoll(formula, results.stream().map(String::valueOf).collect(Collectors.joining(",")), total);
-    }
-
-    String body() {
-        return "掷骰 " + formula + " · " + total + "\n逐骰结果 " + rolls.replace(",", "、");
     }
 
     private static ApiException invalid() {

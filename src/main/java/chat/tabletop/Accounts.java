@@ -32,7 +32,7 @@ import org.springframework.web.bind.annotation.*;
 @Service
 class Accounts implements ApplicationRunner {
     static final String COOKIE = "trpg_session";
-    static final String USER_FIELDS = "id, email, name, avatar_url, platform_admin";
+    static final String USER_FIELDS = "id, email, name, avatar_url, platform_admin, true AS personal_characters";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Duration SESSION_LIFETIME = Duration.ofDays(14);
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
@@ -100,14 +100,34 @@ class Accounts implements ApplicationRunner {
         return null;
     }
 
-    record Identity(long id, boolean platformAdmin) {}
+    boolean bootstrapAdmin(String email) {
+        return email != null && !adminEmail.isBlank() && email.equals(Input.email(adminEmail));
+    }
+
+    String encodePassword(String password) {
+        return passwords.encode(Input.password(password));
+    }
+
+    // Callers hold the user's row lock so a concurrent login cannot survive revocation.
+    void revokeSessions(long userId) {
+        db.update("DELETE FROM password_resets WHERE user_id=?", userId);
+        db.update("DELETE FROM sessions WHERE user_id=?", userId);
+        events.publishEvent(new Rooms.AccessChanged());
+    }
+
+    record Identity(long id, boolean platformAdmin, String sessionHash) {}
 
     Optional<Identity> authenticate(String token) {
         if (token == null || token.length() != 43) return Optional.empty();
+        return authenticateSession(hash(token));
+    }
+
+    Optional<Identity> authenticateSession(String sessionHash) {
         return db.find("""
                 SELECT u.id,u.platform_admin FROM sessions s JOIN users u ON u.id=s.user_id
                 WHERE s.token_hash=? AND s.expires_at>now() AND NOT u.banned
-                """, hash(token)).map(user -> new Identity((long) user.get("id"), (boolean) user.get("platformAdmin")));
+                """, sessionHash).map(user -> new Identity((long) user.get("id"), (boolean) user.get("platformAdmin"),
+                sessionHash));
     }
 
     @Transactional
@@ -197,6 +217,10 @@ class Accounts implements ApplicationRunner {
                 events.publishEvent(new Rooms.AccessChanged());
             }
         }
+        clearSessionCookie(response);
+    }
+
+    void clearSessionCookie(HttpServletResponse response) {
         cookie(response, "", Duration.ZERO);
     }
 
@@ -208,12 +232,14 @@ class Accounts implements ApplicationRunner {
     void sendReset(String email) {
         JavaMailSender sender = mail.getIfAvailable();
         if (sender == null) throw new ApiException(503, "密码重置邮件服务尚未配置");
-        db.find("SELECT id FROM users WHERE email=? AND NOT banned", email).ifPresent(user -> {
-            String token = randomToken();
-            db.update("""
-                    INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES (?,?,now()+interval '30 minutes')
-                    ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at
-                    """, hash(token), user.get("id"));
+        String token = randomToken();
+        int issued = db.update("""
+                INSERT INTO password_resets(token_hash,user_id,expires_at)
+                SELECT ?,id,now()+interval '30 minutes'
+                FROM (SELECT id FROM users WHERE email=? AND NOT banned FOR SHARE) AS account
+                ON CONFLICT (user_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at
+                """, hash(token), email);
+        if (issued > 0) {
             var message = new SimpleMailMessage();
             message.setFrom(from);
             message.setTo(email);
@@ -224,7 +250,7 @@ class Accounts implements ApplicationRunner {
             } catch (MailException error) {
                 LoggerFactory.getLogger(Accounts.class).warn("Password reset email could not be delivered");
             }
-        });
+        }
     }
 
     @Transactional
@@ -239,8 +265,31 @@ class Accounts implements ApplicationRunner {
             throw ApiException.invalid("重置链接已失效");
         }
         db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), userId);
-        db.update("DELETE FROM sessions WHERE user_id=?", userId);
-        events.publishEvent(new Rooms.AccessChanged());
+        revokeSessions(userId);
+    }
+
+    @Transactional
+    void changePassword(Identity identity, String currentPassword, String newPassword) {
+        String validated = Input.password(newPassword);
+        String current;
+        try {
+            current = Input.password(currentPassword);
+        } catch (ApiException invalidCurrent) {
+            throw ApiException.invalid("当前密码不正确");
+        }
+
+        long id = identity.id();
+        var user = db.one("SELECT password_hash FROM users WHERE id=? FOR UPDATE", id);
+        if (authenticateSession(identity.sessionHash()).isEmpty()) {
+            throw new ApiException(401, "请先登录");
+        }
+        if (!passwords.matches(current, (String) user.get("passwordHash"))) {
+            throw ApiException.invalid("当前密码不正确");
+        }
+        if (current.equals(validated)) throw ApiException.invalid("新密码须与当前密码不同");
+
+        db.update("UPDATE users SET password_hash=? WHERE id=?", passwords.encode(validated), id);
+        revokeSessions(id);
     }
 }
 
@@ -260,6 +309,7 @@ class AuthController {
     record Registration(String email, String password, String name, String qqNumber) {}
     record Credentials(String email, String qqNumber, String password) {}
     record Profile(String name, String avatarUrl) {}
+    record PasswordChange(String currentPassword, String newPassword) {}
     record Email(String email) {}
     record Reset(String token, String password) {}
 
@@ -300,6 +350,14 @@ class AuthController {
     Map<String, Object> profile(Accounts.Identity identity, @RequestBody Profile body) {
         return db.one("UPDATE users SET name=?, avatar_url=? WHERE id=? RETURNING " + Accounts.USER_FIELDS,
                 Input.required(body.name(), 40, "昵称"), Input.imageUrl(body.avatarUrl()), identity.id());
+    }
+
+    @PatchMapping("/password")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    void changePassword(Accounts.Identity identity, @RequestBody PasswordChange body, HttpServletResponse response) {
+        redis.limit("change-password", Long.toString(identity.id()), 8, 300);
+        accounts.changePassword(identity, body.currentPassword(), body.newPassword());
+        accounts.clearSessionCookie(response);
     }
 
     @PostMapping("/forgot")
