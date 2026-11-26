@@ -210,6 +210,7 @@ class PublicCampaigns {
             }
         }
         rooms.changed(server);
+        events.publishEvent(new Tabletop.Changed(channel, true));
         return detail(id, actor);
     }
 
@@ -227,7 +228,8 @@ class PublicCampaigns {
         Long character = input.characterId();
         if (character == null && is(row, "requireCharacter")) throw ApiException.invalid("请先选择要提交的人物卡");
         Map<String, Object> sheet = character == null ? Map.of() : db.find("""
-                SELECT name,jsonb_build_object('system',system_key,'name',name,'data',sheet_data)::text AS snapshot
+                SELECT name,jsonb_build_object('system',system_key,'name',name,'data',sheet_data,
+                    'characterId',id,'revision',revision)::text AS snapshot
                 FROM character_sheets WHERE id=? AND owner_id=? AND system_key=?
                 """, character, actor, row.get("ruleSystem"))
                 .orElseThrow(() -> ApiException.invalid("请提交自己持有且符合本团规则的人物卡"));
@@ -238,6 +240,7 @@ class PublicCampaigns {
                   character_name=excluded.character_name,character_snapshot=excluded.character_snapshot,
                   feedback='',revision=public_campaign_applications.revision+1
                 """, id, actor, optional(input.note(), 300, "报名留言"), sheet.get("name"), sheet.get("snapshot"));
+        events.publishEvent(new Tabletop.Changed((long) row.get("channelId"), true));
         return detail(id, actor);
     }
 
@@ -254,6 +257,7 @@ class PublicCampaigns {
                 UPDATE public_campaign_applications SET status='WITHDRAWN',note='',character_name=NULL,
                     character_snapshot=NULL,feedback='',revision=revision+1 WHERE campaign_id=? AND user_id=?
                 """, id, actor);
+        events.publishEvent(new Tabletop.Changed((long) row.get("channelId"), true));
         return detail(id, actor);
     }
 
@@ -286,6 +290,7 @@ class PublicCampaigns {
                     """, row.get("channelId"), server, user);
             rooms.changed(server);
         }
+        events.publishEvent(new Tabletop.Changed((long) row.get("channelId"), true));
         return detail(id, actor);
     }
 
@@ -310,6 +315,7 @@ class PublicCampaigns {
         long server = (long) row.get("serverId");
         admit(server, actor);
         rooms.changed(server);
+        events.publishEvent(new Tabletop.Changed((long) row.get("channelId"), true));
         return detail(id, actor);
     }
 

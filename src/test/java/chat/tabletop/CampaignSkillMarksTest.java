@@ -120,7 +120,7 @@ class CampaignSkillMarksTest {
     }
 
     private static class AccessCampaigns extends Campaigns {
-        AccessCampaigns() { super(null,null,null); }
+        AccessCampaigns() { super(null,null,null,null); }
         @Override Map<String,Object> scope(long channel,long actor,boolean lock,boolean requireView) { return Map.of(); }
         @Override boolean canManage(Map<String,Object> scope,long actor) { return true; }
     }

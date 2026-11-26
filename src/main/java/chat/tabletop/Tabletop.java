@@ -40,7 +40,9 @@ class Tabletop {
     private static final String FILE_FIELDS = "f.id,f.name,f.content_type,f.size,f.uploader_id,u.name AS uploader_name,f.created_at";
     private static final String BARRAGE_FIELDS = "b.id,b.author_id,u.name AS author_name,b.body,b.created_at";
 
-    record Changed(long channelId) {}
+    record Changed(long channelId, boolean campaignDetails) {
+        Changed(long channelId) { this(channelId, false); }
+    }
     record Settings(List<String> panels, Long mapFileId) {}
     record State(List<String> panels, Long mapFileId, List<Map<String, Object>> files,
                  List<Map<String, Object>> barrage) {}
@@ -191,7 +193,7 @@ class Tabletop {
         events.publishEvent(new Changed(channel));
     }
 
-    private Settings settings(long channel) {
+    Settings settings(long channel) {
         return db.find("SELECT array_to_string(panels,',') AS panel_list,map_file_id FROM tabletop_settings WHERE channel_id=?",
                 channel).map(row -> {
                     var list = (String) row.get("panelList");

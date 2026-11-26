@@ -85,20 +85,56 @@ class CampaignPlaySessionsTest {
         assertTrue(events.isEmpty());
     }
 
+    @Test void boundPlayersCannotSwitchOrClearThroughLegacySessionWrites() {
+        var db=new SessionDatabase();
+        db.bound=42L;
+        var access=new AccessCampaigns();
+        access.rule="COC7";
+        var service=new CampaignPlaySessions(db,access,json,event -> {});
+        invalid(() -> service.selectCharacter(3,9,7,43L));
+        invalid(() -> service.selectCharacter(3,9,7,null));
+        var body=json.createObjectNode().put("revision",0).set("values",json.createObjectNode().put("hp_current","3"));
+        invalid(() -> service.save(3,9,7,43,body));
+        assertEquals(0,db.writes);
+    }
+
+    @Test void campaignManagementDoesNotGrantCharacterApprovalOrLockAuthority() {
+        var db=new SessionDatabase();
+        var service=new CampaignCharacterBindings(db,new AccessCampaigns(),event -> {},json);
+        assertEquals(403,assertThrows(ApiException.class,() -> service.lock(3,9,10,new CampaignCharacterBindings.Locks(true,true))).status);
+        assertEquals(403,assertThrows(ApiException.class,() -> service.decide(3,9,12,new CampaignCharacterBindings.Decision(true))).status);
+        assertEquals(403,assertThrows(ApiException.class,() -> service.choose(3,9,10,true,new CampaignCharacterBindings.Selection(42L,1,null,null,null))).status);
+        assertEquals(0,db.writes);
+    }
+
+    @Test void changeProposalMustMatchSourceSeenByPlayer() {
+        var db=new SessionDatabase();
+        db.player=true;
+        db.bound=42L;
+        var access=new AccessCampaigns();
+        access.rule="COC7";
+        var service=new CampaignCharacterBindings(db,access,event -> {},json);
+        var stale=new CampaignCharacterBindings.Selection(43L,1,"申请换角",42L,2);
+        assertEquals(409,assertThrows(ApiException.class,() -> service.choose(3,9,9,false,stale)).status);
+        assertEquals(0,db.writes);
+    }
+
     private static void invalid(org.junit.jupiter.api.function.Executable action) {
         assertEquals(400,assertThrows(ApiException.class,action).status);
     }
     private static class AccessCampaigns extends Campaigns {
         boolean manager=true,started=false,locked=false;
-        AccessCampaigns() { super(null,null,null); }
+        String rule;
+        AccessCampaigns() { super(null,null,null,null); }
         @Override Map<String,Object> scope(long channel,long actor,boolean lock,boolean requireView) {
             assertTrue(requireView); locked=lock;
-            return Map.of("started",started);
+            return rule==null ? Map.of("started",started) : Map.of("started",started,"ruleSystem",rule);
         }
         @Override boolean canManage(Map<String,Object> scope,long actor) { return manager; }
     }
     private static class SessionDatabase extends Database {
         boolean active=true,player=false,closed=false,missingRun=false,missingCard=false;
+        Long bound;
         int writes=0,writeResult=1;
         Object[] lastArgs;
         String lastSql;
@@ -106,6 +142,7 @@ class CampaignPlaySessionsTest {
         @Override Optional<Map<String,Object>> find(String sql,Object... args) {
             lastArgs=args; lastSql=sql;
             if (sql.contains("campaign_participants")) return player ? Optional.of(Map.of("userId",9L)) : Optional.empty();
+            if (sql.contains("FROM campaign_character_bindings")) return Optional.ofNullable(bound).map(id -> Map.of("characterId",id,"revision",1));
             return active ? Optional.of(Map.of("id",7L)) : Optional.empty();
         }
         @Override List<Map<String,Object>> rows(String sql,Object... args) { return List.of(); }

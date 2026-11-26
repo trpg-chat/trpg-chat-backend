@@ -34,7 +34,7 @@ class RealtimeEvents {
 
     @TransactionalEventListener
     void tabletopChanged(Tabletop.Changed updated) {
-        publish(Map.of("type", "tabletop", "channelId", updated.channelId()));
+        publish(Map.of("type", "tabletop", "channelId", updated.channelId(), "campaignDetails", updated.campaignDetails()));
     }
 
     @TransactionalEventListener
