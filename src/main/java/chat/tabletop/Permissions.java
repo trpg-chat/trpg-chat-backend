@@ -53,6 +53,15 @@ class Permissions {
         return new Authority(server, user, (String) row.get("role"), split(row.get("grants")));
     }
 
+    Long publicCampaignId(long server) {
+        return db.find("SELECT id FROM public_campaigns WHERE server_id=?", server)
+                .map(row -> (Long) row.get("id")).orElse(null);
+    }
+
+    void requireRegularServer(long server) {
+        if (publicCampaignId(server) != null) throw ApiException.forbidden();
+    }
+
     Authority lockServer(long server, long user) {
         lockScope(server, user);
         return server(server, user);

@@ -32,11 +32,12 @@ class Campaigns {
     Map<String,Object> scope(long channel, long actor, boolean lock, boolean requireView) {
         if (requireView) permissions.requireChannel(channel, actor, Permissions.VIEW_CHANNEL);
         var room = db.one("""
-                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,cs.rule_system,
+                SELECT c.server_id,c.kind,m.role,cs.host_id,cs.audience_allowed,cs.started,cs.rule_system,pc.id AS public_campaign_id,
                   EXISTS(SELECT FROM campaign_admins a WHERE a.channel_id=c.id AND a.user_id=m.user_id) AS campaign_admin
                 FROM channels c JOIN servers s ON s.id=c.server_id
                 JOIN members m ON m.server_id=c.server_id AND m.user_id=?
                 JOIN users u ON u.id=m.user_id JOIN campaign_sessions cs ON cs.channel_id=c.id
+                LEFT JOIN public_campaigns pc ON pc.channel_id=c.id
                 WHERE c.id=? AND c.kind='TABLETOP' AND NOT c.archived AND NOT s.disabled AND NOT u.banned
                 """, actor, channel);
         if (lock) {
@@ -67,7 +68,7 @@ class Campaigns {
     }
 
     private State readState(long channel, long actor, Map<String,Object> scope) {
-        boolean assign = canAssign(scope, actor);
+        boolean assign = canAssign(scope, actor) && scope.get("publicCampaignId") == null;
         boolean manage = canManage(scope, actor);
         var participant = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
         String status = participant.map(row -> (String) row.get("status")).orElse(null);
@@ -94,6 +95,8 @@ class Campaigns {
             throw ApiException.invalid("请选择要更新的跑团设置");
         }
         if ((body.has("hostId") || body.has("adminIds")) && !canAssign(scope, actor)) throw ApiException.forbidden();
+        if (scope.get("publicCampaignId") != null && (body.has("hostId") || body.has("adminIds")
+                || body.has("audienceAllowed") || body.has("ruleSystem"))) throw ApiException.forbidden();
         long server = (long) scope.get("serverId");
         if (body.has("hostId")) {
             long target = userId(body.get("hostId"));
@@ -141,6 +144,7 @@ class Campaigns {
     @Transactional
     State apply(long channel, long actor) {
         var scope = scope(channel, actor, true, true);
+        requireLegacyRecruitment(scope);
         if (canManage(scope, actor)) throw ApiException.invalid("主持人和管理员无需申请玩家");
         var current = db.find("SELECT status FROM campaign_participants WHERE channel_id=? AND user_id=?", channel, actor);
         if (current.isPresent() && !"APPLIED".equals(current.get().get("status"))) throw ApiException.invalid("你已是玩家或已有待处理邀请");
@@ -155,6 +159,7 @@ class Campaigns {
     @Transactional
     State player(long channel, long actor, long target, String action) {
         var scope = manage(channel, actor);
+        requireLegacyRecruitment(scope);
         long server = (long) scope.get("serverId");
         member(server, target);
         if (Long.valueOf(target).equals(scope.get("hostId")) || db.find("SELECT user_id FROM campaign_admins WHERE channel_id=? AND user_id=?", channel, target).isPresent()) {
@@ -181,6 +186,7 @@ class Campaigns {
     void respond(long channel, long actor, boolean accept) {
         // Invitation holders must be able to respond before private-channel VIEW is granted.
         var scope = scope(channel, actor, true, false);
+        requireLegacyRecruitment(scope);
         int updated = accept
                 ? db.update("UPDATE campaign_participants SET status='PLAYER' WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor)
                 : db.update("DELETE FROM campaign_participants WHERE channel_id=? AND user_id=? AND status='INVITED'", channel, actor);
@@ -254,6 +260,10 @@ class Campaigns {
 
     private void member(long server, long user) {
         db.one("SELECT m.user_id FROM members m JOIN users u ON u.id=m.user_id WHERE m.server_id=? AND m.user_id=? AND NOT u.banned", server, user);
+    }
+
+    private static void requireLegacyRecruitment(Map<String,Object> scope) {
+        if (scope.get("publicCampaignId") != null) throw ApiException.forbidden();
     }
 
     private static long userId(JsonNode value) {

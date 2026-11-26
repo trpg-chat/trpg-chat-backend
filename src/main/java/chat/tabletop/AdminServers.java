@@ -120,6 +120,9 @@ class AdminServers {
     void transfer(long actor, long id, long expectedOwner, long newOwner, String reason) {
         String note = Input.required(reason, 500, "操作原因");
         var server = lockServer(id);
+        if (db.find("SELECT id FROM public_campaigns WHERE server_id=?", id).isPresent()) {
+            throw ApiException.invalid("公共跑团房间不支持通过服务器移交服主");
+        }
         long owner = (long) server.get("ownerId");
         if (owner == newOwner) return;
         if (owner != expectedOwner) throw new ApiException(409, "服主已变更，请重新打开详情确认");

@@ -69,6 +69,7 @@ class Rooms {
     @Transactional
     Map<String, Object> edit(long server, long actor, String name, String url, boolean keepIcon, MultipartFile file) {
         permissions.lockServer(server, actor).require(MANAGE_SERVER);
+        permissions.requireRegularServer(server);
         db.update("UPDATE servers SET name=? WHERE id=?", Input.required(name, 60, "服务器名称"), server);
         if (!keepIcon) writeIcon(server, url, file);
         changed(server);
@@ -101,6 +102,7 @@ class Rooms {
     @Transactional
     Map<String, Object> category(long server, long actor, String name) {
         permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
+        permissions.requireRegularServer(server);
         var category = db.one("""
                 INSERT INTO categories(server_id,name,position)
                 SELECT ?,?,COALESCE(MAX(position)+1,0) FROM categories WHERE server_id=?
@@ -114,6 +116,7 @@ class Rooms {
     Map<String, Object> editCategory(long id, long actor, String name, Integer position) {
         long server = categoryServer(id);
         permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
+        permissions.requireRegularServer(server);
         db.update("UPDATE categories SET name=? WHERE id=?", Input.required(name, 60, "分类名称"), id);
         if (position != null) reorder("categories", "server_id=?", id, position, server);
         changed(server);
@@ -125,6 +128,7 @@ class Rooms {
         long server = categoryServer(id);
         var authority = permissions.lockServer(server, actor);
         authority.require(MANAGE_CHANNELS);
+        permissions.requireRegularServer(server);
         permissions.requireCategoryTransition(authority, id, authority.grants());
         db.update("""
                 WITH moved AS (
@@ -152,6 +156,7 @@ class Rooms {
         String type = kind == null ? "TEXT" : kind;
         if (!Set.of("TEXT", "TABLETOP", "TICKET").contains(type)) throw ApiException.invalid("无效的频道类型");
         permissions.lockServer(server, actor).require(MANAGE_CHANNELS);
+        permissions.requireRegularServer(server);
         validateCategory(server, category);
         var channel = insertChannel(server, actor, name, category, restricted, type);
         if ("TABLETOP".equals(type)) {
@@ -187,6 +192,7 @@ class Rooms {
     Map<String, Object> editChannel(long id, long actor, String name, Long category, Integer position, Boolean requestedPrivacy) {
         var room = permissions.lockChannel(id, actor, MANAGE_CHANNELS);
         long server = (long) room.get("serverId");
+        permissions.requireRegularServer(server);
         boolean previousPrivacy = (boolean) room.get("privateChannel");
         boolean restricted = requestedPrivacy == null ? previousPrivacy : requestedPrivacy;
         Long previousCategory = (Long) room.get("categoryId");
@@ -238,6 +244,7 @@ class Rooms {
     void removeChannel(long id, long actor) {
         var room = permissions.lockChannel(id, actor, MANAGE_CHANNELS);
         long server = (long) room.get("serverId");
+        permissions.requireRegularServer(server);
         if ("TICKET".equals(room.get("kind")) && db.find("""
                 SELECT 1 FROM channel_tickets t JOIN channels c ON c.id=t.campaign_id AND NOT c.archived
                 WHERE t.board_id=? AND NOT EXISTS (
@@ -256,6 +263,7 @@ class Rooms {
     Map<String, Object> invite(long server, long actor, int hours) {
         if (hours < 1 || hours > 168) throw ApiException.invalid("邀请有效期须为 1 至 168 小时");
         permissions.lockServer(server, actor).require(MANAGE_INVITES);
+        permissions.requireRegularServer(server);
         return db.one("""
                 INSERT INTO invites(code,server_id,expires_at)
                 VALUES (?,?,now()+(? * interval '1 hour')) RETURNING code,expires_at
@@ -265,6 +273,7 @@ class Rooms {
     @Transactional
     void revoke(long server, long actor, String code) {
         permissions.lockServer(server, actor).require(MANAGE_INVITES);
+        permissions.requireRegularServer(server);
         db.update("DELETE FROM invites WHERE server_id=? AND code=?", server, code);
     }
 
@@ -278,6 +287,7 @@ class Rooms {
         db.find("""
                 SELECT i.code FROM invites i JOIN servers s ON s.id=i.server_id
                 WHERE i.code=? AND i.expires_at>now() AND NOT s.disabled
+                  AND NOT EXISTS(SELECT FROM public_campaigns pc WHERE pc.server_id=s.id)
                 """, code).orElseThrow(() -> new ApiException(404, "邀请不存在或已失效"));
         if (db.update("INSERT INTO members(server_id,user_id,role) VALUES (?,?,'MEMBER') ON CONFLICT DO NOTHING",
                 server, user) > 0) changed(server);
@@ -287,6 +297,7 @@ class Rooms {
     @Transactional
     void member(long server, long actor, long target, String role) {
         var authority = permissions.lockServer(server, actor);
+        permissions.requireRegularServer(server);
         String targetRole = permissions.memberRole(server, target);
         if ("OWNER".equals(targetRole)) {
             throw ApiException.invalid("服主不能退出或被移除");
@@ -343,6 +354,7 @@ class RoomsController {
         redis.touch(actor.id());
         return db.rows("SELECT " + Rooms.SERVER + """
                  FROM servers s JOIN members m ON m.server_id=s.id WHERE m.user_id=? AND NOT s.disabled
+                 AND NOT EXISTS(SELECT FROM public_campaigns pc WHERE pc.server_id=s.id)
                  ORDER BY s.id
                 """, actor.id());
     }
@@ -392,6 +404,8 @@ class RoomsController {
     @GetMapping("/servers/{id}")
     Map<String, Object> details(Accounts.Identity actor, @PathVariable long id) {
         var server = rooms.membership(id, actor.id());
+        Long publicCampaignId = permissions.publicCampaignId(id);
+        if (publicCampaignId != null) server.put("publicCampaignId", publicCampaignId);
         redis.touch(actor.id());
         var channels = db.rows("""
                 SELECT c.id,c.name,c.category_id,c.position,c.private_channel,c.kind,reading.last_read_message_id,
