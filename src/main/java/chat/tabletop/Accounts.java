@@ -154,7 +154,12 @@ class Accounts implements ApplicationRunner {
 
     @Transactional
     LoginAttempt login(String identifier, boolean byQq, String password, HttpServletResponse response) {
-        String condition = byQq ? "qq_number=? AND email IS NULL" : "email=?";
+        // A shared QQ number may already be the only login for one legacy account.
+        String condition = byQq ? """
+                id = (SELECT COALESCE(MIN(id) FILTER (WHERE email IS NULL),
+                                      CASE WHEN COUNT(*) = 1 THEN MIN(id) END)
+                      FROM users WHERE qq_number=?)
+                """ : "email=?";
         var row = db.find("SELECT " + USER_FIELDS + ", password_hash, banned FROM users WHERE " + condition + " FOR SHARE", identifier);
         String validated;
         try {
