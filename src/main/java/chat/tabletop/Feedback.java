@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api")
 class Feedback {
+    private static final int PAGE_SIZE = 25;
     private static final Set<String> TYPES = Set.of("bug", "suggestion", "other");
     private final Database db;
     private final JdbcTemplate jdbc;
@@ -45,6 +46,18 @@ class Feedback {
                 INSERT INTO user_feedback(user_id,type,title,description,contact)
                 VALUES (?,?,?,?,?) RETURNING id,submitted_at
                 """, actor.id(), draft.type(), title, description, contact);
+    }
+
+    @GetMapping("/admin/feedback")
+    @PlatformAdmin
+    @Transactional(readOnly = true)
+    Map<String, Object> list(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100_000) throw ApiException.invalid("无效的页码");
+        var rows = db.rows("""
+                SELECT id,user_id,type,title,description,contact,submitted_at
+                FROM user_feedback ORDER BY submitted_at DESC,id DESC LIMIT ? OFFSET ?
+                """, PAGE_SIZE + 1, page * PAGE_SIZE);
+        return Map.of("items", rows.stream().limit(PAGE_SIZE).toList(), "hasMore", rows.size() > PAGE_SIZE);
     }
 
     @GetMapping("/admin/feedback/export")
