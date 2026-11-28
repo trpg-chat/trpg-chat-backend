@@ -182,7 +182,7 @@ class PublicCampaigns {
         if (!Objects.equals(settings.ruleSystem(), row.get("ruleSystem")) && (is(row, "started")
                 || db.find("SELECT 1 FROM campaign_play_sessions WHERE channel_id=? LIMIT 1", channel).isPresent()
                 || db.find("""
-                        SELECT 1 FROM public_campaign_applications WHERE campaign_id=? AND status NOT IN ('REJECTED','WITHDRAWN') LIMIT 1
+                        SELECT 1 FROM public_campaign_applications WHERE campaign_id=? AND status IN ('PENDING','REVISION','APPROVED') LIMIT 1
                         """, id).isPresent())) {
             throw new ApiException(409, "已有报名或跑团场次，无法更改规则");
         }
@@ -295,6 +295,28 @@ class PublicCampaigns {
     }
 
     @Transactional
+    Map<String, Object> removePlayer(long id, long actor, long user) {
+        var row = manage(id, actor, user);
+        var application = db.one("SELECT status FROM public_campaign_applications WHERE campaign_id=? AND user_id=?", id, user);
+        if ("REVOKED".equals(application.get("status"))) return detail(id, actor);
+        if (!"APPROVED".equals(application.get("status"))) {
+            throw new ApiException(409, "只能移除已入团的玩家");
+        }
+        long server = (long) row.get("serverId");
+        // Membership owns the player seat and character bindings through cascading foreign keys.
+        if (db.update("DELETE FROM members WHERE server_id=? AND user_id=? AND role='MEMBER'", server, user) != 1) {
+            throw new ApiException(409, "成员身份已变更，请刷新后重试");
+        }
+        db.update("""
+                UPDATE public_campaign_applications SET status='REVOKED',revision=revision+1
+                WHERE campaign_id=? AND user_id=?
+                """, id, user);
+        events.publishEvent(new Rooms.AccessChanged(server, user));
+        events.publishEvent(new Tabletop.Changed((long) row.get("channelId"), true));
+        return detail(id, actor);
+    }
+
+    @Transactional
     Map<String, Object> invite(long id, long actor, Invitation input) {
         manage(id, actor);
         String name = Input.required(input.name(), 40, "受邀人的昵称");
@@ -311,7 +333,8 @@ class PublicCampaigns {
     Map<String, Object> observe(long id, long actor) {
         var row = locked(id, actor, actor);
         if (is(row, "canEnter")) return detail(id, actor);
-        if (!"PUBLIC".equals(row.get("visibility")) || !is(row, "audienceAllowed")) throw ApiException.forbidden();
+        if (!"PUBLIC".equals(row.get("visibility")) || !is(row, "audienceAllowed")
+                || "REVOKED".equals(row.get("applicationStatus"))) throw ApiException.forbidden();
         long server = (long) row.get("serverId");
         admit(server, actor);
         rooms.changed(server);
@@ -436,6 +459,11 @@ class PublicCampaignsController {
     @PostMapping("/{id}/invitations")
     Map<String, Object> invite(Accounts.Identity actor, @PathVariable long id, @RequestBody PublicCampaigns.Invitation body) {
         return campaigns.invite(id, actor.id(), body);
+    }
+
+    @DeleteMapping("/{id}/players/{user}")
+    Map<String, Object> removePlayer(Accounts.Identity actor, @PathVariable long id, @PathVariable long user) {
+        return campaigns.removePlayer(id, actor.id(), user);
     }
 
     @PostMapping("/{id}/observe")
