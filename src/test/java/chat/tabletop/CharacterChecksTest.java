@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class CharacterChecksTest {
@@ -89,6 +90,75 @@ class CharacterChecksTest {
         var context = context("COC7", "{\"additional_skills\":\"侦查90%\"}", "{}");
         assertThrows(ApiException.class, () -> CharacterChecks.rollNamed(context, "侦查"));
         assertEquals("coc 90 regular +0", CharacterChecks.rollNamed(context, "extra0").formula());
+    }
+
+    @Test void resolvesOfficialBattleAndMathSpecialtyDefaults() throws Exception {
+        for (var specialty : Map.of("斧", 15, "Chain Saw", 10, "連枷", 10, "絞索", 15, "矛", 20, "劍", 20, "鞭", 5).entrySet()) {
+            var card = json.createObjectNode().put("fighting_other_specialty", specialty.getKey());
+            assertEquals(specialty.getValue(), check(context("COC7", card.toString(), "{}"), "fighting_other").value());
+        }
+        for (var specialty : Map.of("弓術", 15, "噴火器", 10, "Heavy Weapons", 10, "機槍", 10, "步槍 / 霰彈槍", 25, "SMG", 15).entrySet()) {
+            var card = json.createObjectNode().put("firearms_other_two_specialty", specialty.getKey());
+            String id = specialty.getValue() == 25 ? "firearms_rifle_shotgun" : "firearms_other_two";
+            assertEquals(specialty.getValue(), check(context("COC7", card.toString(), "{}"), id).value());
+        }
+        for (String specialty : new String[]{"数学", "數學", "Mathematics"}) {
+            var card = json.createObjectNode().put("science_three_specialty", specialty);
+            assertEquals(10, check(context("COC7", card.toString(), "{}"), "science_three").value());
+        }
+    }
+
+    @Test void correctsOldBaseOnlyWithMatchingSavedBreakdown() throws Exception {
+        var card = json.createObjectNode().put("fighting_other_specialty", "剑").put("fighting_other", "20")
+                .put("science_specialty", "数学").put("science", "6");
+        var context = context("COC7", card.toString(), "{}");
+        assertEquals(20, check(context, "fighting_other").value());
+        assertEquals(6, check(context, "science").value());
+        card.put("coc_skill_parts", "{\"fighting_other\":[15,3],\"science\":[0,0]}")
+                .put("coc_interest_allocations", "{\"fighting_other\":2,\"science\":5}");
+        context = context("COC7", card.toString(), "{}");
+        assertEquals(40, check(context, "fighting_other").value());
+        assertEquals(15, check(context, "science").value());
+        card.put("coc_skill_bases", "{\"fighting_other\":0}").put("science", "16");
+        context = context("COC7", card.toString(), "{}");
+        assertEquals(20, check(context, "fighting_other").value());
+        assertEquals(16, check(context, "science").value());
+    }
+
+    @Test void choosesOneRifleCheckAndAcceptsOldNamedAndStructuredCommands() throws Exception {
+        var card = json.createObjectNode().put("firearms_rifle_shotgun", "65")
+                .put("firearms_other_specialty", "Shotgun").put("firearms_other_two_specialty", "冲锋枪")
+                .put("coc_skill_parts", "{\"firearms_other\":[7,0]}");
+        var context = context("COC7", card.toString(), "{}");
+        assertEquals(32, check(context, "firearms_rifle_shotgun").value());
+        assertEquals(15, check(context, "firearms_other_two").value());
+        assertTrue(CharacterChecks.preview(context).checks().stream().noneMatch(item -> item.id().equals("firearms_other")));
+        assertEquals("coc 32 hard +1", CharacterChecks.rollNamed(context, "其他射击（Shotgun） hard 1").formula());
+        assertEquals("coc 32 regular +0", CharacterChecks.rollNamed(context, "射击：步枪 / 霰弹枪").formula());
+        var request = new CharacterChecks.Request(2, 3, "firearms_other", null, null, null, null, null);
+        assertEquals("firearms_rifle_shotgun", CharacterChecks.rollResolved(context, request).check().id());
+    }
+
+    @Test void classicDefaultsAreAbsentButSavedInvestmentsAndOlderCommandsWork() throws Exception {
+        var classic = context("COC7", "{\"era\":\"煤氣燈 １８９５\",\"computer_use\":\"5\",\"electronics\":\"42.0\"}", "{}");
+        assertTrue(CharacterChecks.preview(classic).checks().stream().noneMatch(item -> item.id().equals("computer_use")));
+        assertEquals(42, check(classic, "electronics").value());
+        var modern = context("COC7", "{\"era\":\"现代\",\"pilot_specialty\":\"船艇\",\"pilot\":\"50\"}", "{}");
+        assertEquals(5, check(modern, "computer_use").value());
+        assertEquals(1, check(modern, "electronics").value());
+        assertEquals("coc 15 regular +0", CharacterChecks.rollNamed(modern, "魅惑").formula());
+        assertEquals("coc 15 regular +0", CharacterChecks.rollNamed(modern, "取悦").formula());
+        assertEquals("coc 20 regular +0", CharacterChecks.rollNamed(modern, "驾驶汽车").formula());
+        assertEquals("coc 50 regular +0", CharacterChecks.rollNamed(modern, "驾驶：飞行器（船艇）").formula());
+        assertEquals("coc 50 regular +0", CharacterChecks.rollNamed(modern, "驾驶：船艇").formula());
+    }
+
+    @Test void sanityChecksUseMythosCapAndInterpretOlderNumericAttributes() throws Exception {
+        var context = context("COC7", "{\"cthulhu_mythos\":\"20\",\"str\":\"1e2\",\"dex\":\"5.3e1\"}",
+                "{\"san_current\":\"90\"}");
+        assertEquals(100, check(context, "str").value());
+        assertEquals(26, check(context, "dodge").value());
+        assertEquals("d100 ≤ 79", CharacterChecks.rollNamed(context, "理智").formula());
     }
 
     private CharacterChecks.Context context(String system, String data, String values) throws Exception {

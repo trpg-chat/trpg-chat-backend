@@ -65,7 +65,7 @@ class CampaignPlaySessionsTest {
         db.missingRun=false;
         db.missingCard=true;
         assertEquals(404,assertThrows(ApiException.class,() -> service.save(3,9,7,43,body)).status);
-        assertArrayEquals(new Object[]{43L,9L},db.lastArgs);
+        assertArrayEquals(new Object[]{3L,43L,9L},db.lastArgs);
         assertEquals(0,db.writes);
     }
 
@@ -96,6 +96,22 @@ class CampaignPlaySessionsTest {
         var body=json.createObjectNode().put("revision",0).set("values",json.createObjectNode().put("hp_current","3"));
         invalid(() -> service.save(3,9,7,43,body));
         assertEquals(0,db.writes);
+    }
+
+    @Test void limitsNewSanityValuesWithoutDiscardingUnchangedLegacyState() {
+        var db = new SessionDatabase();
+        db.mythos = "20";
+        db.previousState = "{\"san_current\":\"90\",\"san_session_start\":\"91\"}";
+        var service = new CampaignPlaySessions(db,new AccessCampaigns(),json,event -> {});
+        var body = json.createObjectNode().put("revision",0);
+        var values = body.putObject("values").put("san_current","90").put("san_session_start","91");
+        invalid(() -> service.save(3,9,7,42,body));
+        body.put("revision",2);
+        assertDoesNotThrow(() -> service.save(3,9,7,42,body));
+        values.put("san_current","89");
+        invalid(() -> service.save(3,9,7,42,body));
+        values.put("san_current","79");
+        assertDoesNotThrow(() -> service.save(3,9,7,42,body));
     }
 
     @Test void campaignManagementDoesNotGrantCharacterApprovalOrLockAuthority() {
@@ -135,6 +151,7 @@ class CampaignPlaySessionsTest {
     private static class SessionDatabase extends Database {
         boolean active=true,player=false,closed=false,missingRun=false,missingCard=false;
         Long bound;
+        String mythos, previousState;
         int writes=0,writeResult=1;
         Object[] lastArgs;
         String lastSql;
@@ -143,6 +160,7 @@ class CampaignPlaySessionsTest {
             lastArgs=args; lastSql=sql;
             if (sql.contains("campaign_participants")) return player ? Optional.of(Map.of("userId",9L)) : Optional.empty();
             if (sql.contains("FROM campaign_character_bindings")) return Optional.ofNullable(bound).map(id -> Map.of("characterId",id,"revision",1));
+            if (sql.contains("SELECT state_values")) return Optional.ofNullable(previousState).map(state -> Map.of("values",state));
             return active ? Optional.of(Map.of("id",7L)) : Optional.empty();
         }
         @Override List<Map<String,Object>> rows(String sql,Object... args) { return List.of(); }
@@ -152,8 +170,9 @@ class CampaignPlaySessionsTest {
                 if (missingRun) throw ApiException.missing();
                 var row=new LinkedHashMap<String,Object>(); row.put("endedAt",closed ? Instant.now() : null); return row;
             }
-            if (sql.startsWith("SELECT system_key")) {
-                if (missingCard) throw ApiException.missing(); return Map.of("system","COC7");
+            if (sql.startsWith("SELECT c.system_key")) {
+                if (missingCard) throw ApiException.missing();
+                return mythos == null ? Map.of("system","COC7") : Map.of("system","COC7","mythos",mythos);
             }
             if (sql.contains("JOIN character_sheets")) return new LinkedHashMap<>(Map.of("characterId",42L,"values","{\"hp_current\":\"3\"}"));
             return Map.of("id",7L);

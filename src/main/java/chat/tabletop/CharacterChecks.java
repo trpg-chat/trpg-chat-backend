@@ -2,9 +2,12 @@ package chat.tabletop;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /** Resolves linked checks from the latest saved card and session state. */
@@ -23,7 +26,7 @@ final class CharacterChecks {
     }
 
     record Preview(int cardRevision, int stateRevision, List<Check> checks) {}
-    record Resolved(RuleDice dice, Check check) {}
+    record Resolved(RuleDice dice, Check check, int bonusDice) {}
     record Request(Integer cardRevision, Integer stateRevision, String checkId, Integer target, String difficulty,
                    Integer bonusDice, String advantage, Integer adjustment) {}
     private record Ability(String key, String label) {}
@@ -33,6 +36,7 @@ final class CharacterChecks {
     }
 
     private static final Pattern EXTRA_SKILL = Pattern.compile("(.{1,80}?)(?<![0-9])([0-9]{1,3})\\s*[%％]");
+    private static final String RIFLE_LABEL = "射击：步枪 / 霰弹枪";
 
     private static final Ability STR = new Ability("strength", "力量");
     private static final Ability DEX = new Ability("dexterity", "敏捷");
@@ -64,7 +68,7 @@ final class CharacterChecks {
             new CocSkill("natural_world", "博物学", 10), new CocSkill("navigate", "导航", 10),
             new CocSkill("occult", "神秘学", 5), new CocSkill("psychoanalysis", "精神分析", 1),
             new CocSkill("psychology", "心理学", 10), new CocSkill("spot_hidden", "侦查", 25),
-            new CocSkill("track", "追踪", 10), new CocSkill("charm", "魅惑", 15),
+            new CocSkill("track", "追踪", 10), new CocSkill("charm", "取悦", 15),
             new CocSkill("climb", "攀爬", 20), new CocSkill("credit_rating", "信用评级", 0),
             new CocSkill("disguise", "乔装", 5), new CocSkill("drive_auto", "汽车驾驶", 20),
             new CocSkill("electrical_repair", "电气维修", 10), new CocSkill("fast_talk", "话术", 5),
@@ -75,10 +79,10 @@ final class CharacterChecks {
             new CocSkill("stealth", "潜行", 20), new CocSkill("swim", "游泳", 20),
             new CocSkill("throw", "投掷", 20), new CocSkill("computer_use", "计算机使用（现代）", 5),
             new CocSkill("electronics", "电子学（现代）", 1), new CocSkill("fighting_brawl", "格斗：斗殴", 25),
-            new CocSkill("firearms_handgun", "射击：手枪", 20), new CocSkill("firearms_rifle_shotgun", "射击：步枪 / 霰弹枪", 25),
-            new CocSkill("fighting_other", "其他格斗", null, true), new CocSkill("firearms_other", "其他射击", null, true),
+            new CocSkill("firearms_handgun", "射击：手枪", 20), new CocSkill(CocSkillRules.RIFLE, RIFLE_LABEL, 25),
+            new CocSkill("fighting_other", "其他格斗", 0, true), new CocSkill("firearms_other", "其他射击", 0, true),
             new CocSkill("language_other", "外语", 1, true), new CocSkill("art_craft", "艺术 / 手艺", 5, true),
-            new CocSkill("science", "科学", 1, true), new CocSkill("pilot", "驾驶：飞行器", 1, true),
+            new CocSkill("science", "科学", 1, true), new CocSkill("pilot", "驾驶", 1, true),
             new CocSkill("survival", "生存", 10, true), new CocSkill("art_craft_two", "技艺②", 5, true),
             new CocSkill("art_craft_three", "技艺③", 5, true), new CocSkill("fighting_other_two", "格斗②", 0, true),
             new CocSkill("fighting_other_three", "格斗③", 0, true), new CocSkill("firearms_other_two", "射击②", 0, true),
@@ -92,9 +96,37 @@ final class CharacterChecks {
     private CharacterChecks() {}
 
     static boolean allowsCocInterest(String key) {
+        return !"cthulhu_mythos".equals(key) && isCocSkill(key);
+    }
+
+    static boolean isCocSkill(String key) {
         if ("dodge".equals(key) || "language_own".equals(key)) return true;
-        return !"cthulhu_mythos".equals(key)
-                && COC_SKILLS.stream().anyMatch(skill -> skill.key().equals(key));
+        return COC_SKILLS.stream().anyMatch(skill -> skill.key().equals(key));
+    }
+
+    static Integer cocSkillBase(String key, Function<String, String> value) {
+        if ("dodge".equals(key)) {
+            var dex = cocCardNumber(value.apply("dex"), 1, 999);
+            return dex == null ? null : dex / 2;
+        }
+        if ("language_own".equals(key)) return cocCardNumber(value.apply("edu"), 1, 999);
+        var specialty = CocSkillRules.specialtyBase(key, Objects.requireNonNullElse(value.apply(key + "_specialty"), ""));
+        if (specialty != null) return specialty;
+        return COC_SKILLS.stream().filter(skill -> skill.key().equals(key)).map(CocSkill::base).findFirst().orElse(null);
+    }
+
+    static boolean cocSkillNeedsSpecialty(String key) {
+        return "language_own".equals(key) || COC_SKILLS.stream().anyMatch(skill -> skill.key().equals(key) && skill.specialty());
+    }
+
+    static String cocSpecialtyField(String key) { return "language_own".equals(key) ? "language_own_name" : key + "_specialty"; }
+
+    static String cocSkillLabel(String key) {
+        return switch (key) {
+            case "dodge" -> "闪避";
+            case "language_own" -> "母语";
+            default -> COC_SKILLS.stream().filter(skill -> skill.key().equals(key)).map(CocSkill::label).findFirst().orElse(key);
+        };
     }
 
     static Preview preview(Context context) {
@@ -108,19 +140,38 @@ final class CharacterChecks {
     private static void addCocChecks(Context context, List<Check> checks) {
         var card = context.card();
         var state = context.state();
-        add(checks, "san_current", "理智检定", "percentile", number(state, "san_current", 0, 99));
+        Integer sanity = number(state, "san_current", 0, 99);
+        if (sanity != null) add(checks, "san_current", "理智检定", "percentile", Math.min(sanity, cocSanityMaximum(card.path("cthulhu_mythos").asText())));
         add(checks, "luck_current", "幸运检定", "percentile", number(state, "luck_current", 0, 99));
         for (var ability : COC_ABILITIES) {
-            add(checks, ability.key(), ability.label(), "cocAbility", number(card, ability.key(), 1, 999));
+            add(checks, ability.key(), ability.label(), "cocAbility", cocCardNumber(card.path(ability.key()).asText(), 1, 999));
         }
-        Integer dex = number(card, "dex", 1, 999);
-        add(checks, "dodge", "闪避", "cocSkill", score(card, "dodge", dex == null ? null : dex / 2));
-        add(checks, "language_own", "母语", "cocSkill", score(card, "language_own", number(card, "edu", 1, 999)));
+        Function<String, String> value = key -> card.path(key).asText();
+        boolean classic = CocSkillRules.isClassic(value.apply("era"));
+        JsonNode bases = CocSkillRules.metadata(value.apply(CocSkillRules.BASES));
+        JsonNode parts = CocSkillRules.metadata(value.apply(CocSkillRules.PARTS));
+        JsonNode interest = CocSkillRules.metadata(value.apply(CocCustomSkills.INTEREST_ALLOCATIONS));
+        for (String key : List.of("dodge", "language_own")) {
+            add(checks, key, cocSkillLabel(key), "cocSkill", skillScore(card, key, cocSkillBase(key, value),
+                    CocSkillRules.recording(key, bases, parts, interest)));
+        }
+        String rifle = CocSkillRules.rifleSource(value, bases, parts, interest);
         for (var skill : COC_SKILLS) {
-            String specialty = card.path(skill.key() + "_specialty").asText().strip();
+            String key = skill.key();
+            if (CocSkillRules.RIFLE.equals(key)) {
+                var score = skillScore(card, rifle, 25, CocSkillRules.recording(rifle, bases, parts, interest));
+                add(checks, key, skill.label(), "cocSkill", score);
+                continue;
+            }
+            String specialty = value.apply(key + "_specialty").strip();
             if (skill.specialty() && specialty.isEmpty()) continue;
+            if (CocSkillRules.isRifle(key, specialty)) continue;
+            var recorded = CocSkillRules.recording(key, bases, parts, interest);
+            if (classic && CocSkillRules.MODERN_SKILLS.containsKey(key)
+                    && !CocSkillRules.historicalModernSkill(key, cocCardNumber(value.apply(key), 0, 999), recorded)) continue;
             String label = skill.specialty() ? skill.label() + "（" + singleLine(specialty, 60) + "）" : skill.label();
-            add(checks, skill.key(), label, "cocSkill", score(card, skill.key(), skill.base()));
+            var base = CocSkillRules.specialtyBase(key, specialty);
+            add(checks, key, label, "cocSkill", skillScore(card, key, base == null ? skill.base() : base, recorded));
         }
         var extra = card.path("additional_skills").asText().lines().toList();
         for (int line = 0; line < extra.size(); line++) {
@@ -182,9 +233,12 @@ final class CharacterChecks {
                 || !Integer.valueOf(preview.stateRevision()).equals(request.stateRevision())) {
             throw new ApiException(409, "卡面或场次状态已更新，请重新核对检定数值");
         }
-        var check = preview.checks().stream().filter(item -> item.id().equals(request.checkId())).findFirst()
+        String id = request.checkId();
+        if ("COC7".equals(context.system()) && CocSkillRules.isRifle(id, context.card().path(id + "_specialty").asText())) id = CocSkillRules.RIFLE;
+        String checkId = id;
+        var check = preview.checks().stream().filter(item -> item.id().equals(checkId)).findFirst()
                 .orElseThrow(() -> ApiException.invalid("该角色当前无法使用此检定"));
-        return new Resolved(roll(context, check, request), check);
+        return resolve(context, check, request);
     }
 
     static RuleDice rollNamed(Context context, String expression) {
@@ -196,7 +250,7 @@ final class CharacterChecks {
         int length = 0;
         boolean ambiguous = false;
         for (var check : preview(context).checks()) {
-            for (String label : List.of(check.id(), check.commandName(), check.label())) {
+            for (String label : checkNames(context, check)) {
                 if (!expression.startsWith(label)
                         || (expression.length() > label.length() && !Character.isWhitespace(expression.charAt(label.length())))) continue;
                 if (label.length() > length) {
@@ -211,7 +265,31 @@ final class CharacterChecks {
         if (matched == null) throw ApiException.invalid("未找到该角色的检定，请在团务中查看可用名称");
         if (ambiguous) throw ApiException.invalid("有多项检定使用这个名称，请在角色卡上区分名称后重试");
         String options = expression.substring(length).strip().toLowerCase(Locale.ROOT);
-        return new Resolved(roll(context, matched, namedRequest(matched, options)), matched);
+        return resolve(context, matched, namedRequest(matched, options));
+    }
+
+    private static List<String> checkNames(Context context, Check check) {
+        List<String> names = new ArrayList<>(List.of(check.id(), check.commandName(), check.label()));
+        if (!"COC7".equals(context.system())) return names;
+        switch (check.id()) {
+            case "charm" -> names.addAll(List.of("魅惑", "取悅"));
+            case "drive_auto" -> names.addAll(List.of("驾驶汽车", "汽車駕駛", "駕駛汽車", "驾车", "駕車"));
+            case "pilot" -> {
+                String specialty = singleLine(context.card().path("pilot_specialty").asText(), 60);
+                names.addAll(List.of("驾驶", "駕駛", "驾驶：" + specialty, "驾驶:" + specialty, "驾驶：飞行器（" + specialty + "）"));
+            }
+            case CocSkillRules.RIFLE -> {
+                names.addAll(List.of("射击：步枪/霰弹枪", "步枪 / 霰弹枪", "步枪/霰弹枪", "步枪", "霰弹枪"));
+                for (String slot : CocSkillRules.FIREARM_SLOTS) {
+                    String specialty = context.card().path(slot + "_specialty").asText().strip();
+                    if (!CocSkillRules.isRifle(slot, specialty)) continue;
+                    names.add(slot);
+                    names.add(cocSkillLabel(slot) + "（" + singleLine(specialty, 60) + "）");
+                }
+            }
+            default -> { }
+        }
+        return names;
     }
 
     static boolean startsWithHan(String value) {
@@ -251,12 +329,12 @@ final class CharacterChecks {
         return ApiException.invalid("角色检定格式如 /roll 幸运、/roll 侦查 hard 1 或 /roll 察觉 15 adv");
     }
 
-    private static RuleDice roll(Context context, Check check, Request request) {
+    private static Resolved resolve(Context context, Check check, Request request) {
+        int bonusDice = check.kind().startsWith("coc") ? bounded(request.bonusDice(), -2, 2) : 0;
         RuleDice dice = switch (check.kind()) {
             case "percentile" -> BuiltinRolls.percentile(check.value());
             case "cocAbility", "cocSkill" -> {
                 String difficulty = choice(request.difficulty(), "regular", List.of("regular", "hard", "extreme"));
-                int bonusDice = bounded(request.bonusDice(), -2, 2);
                 yield BuiltinRolls.parse("coc " + check.value() + " " + difficulty + " " + bonusDice);
             }
             default -> {
@@ -274,12 +352,37 @@ final class CharacterChecks {
             case "percentile", "initiative", "death" -> "";
             default -> " · " + dice.checkName();
         };
-        return new RuleDice(dice.formula(), dice.rolls(), dice.total(), dice.ruleName(),
-                singleLine(context.name(), 80) + " · " + check.label() + detail, dice.outcome());
+        return new Resolved(new RuleDice(dice.formula(), dice.rolls(), dice.total(), dice.ruleName(),
+                singleLine(context.name(), 80) + " · " + check.label() + detail, dice.outcome()), check, bonusDice);
     }
 
-    private static Integer score(JsonNode card, String key, Integer base) {
-        return card.path(key).asText().isBlank() ? base : number(card, key, 0, 999);
+    private static Integer skillScore(JsonNode card, String key, Integer base, CocSkillRules.Recording recording) {
+        String raw = card.path(key).asText();
+        if (raw.isBlank()) {
+            Integer recordedBase = recording.base() == null ? base : recording.base();
+            if (recordedBase == null && !recording.hasAllocation()) return null;
+            int total = Objects.requireNonNullElse(recordedBase, 0) + recording.allocated();
+            return total <= 999 ? total : null;
+        }
+        Integer saved = cocCardNumber(raw, 0, 999);
+        if (saved == null) return null;
+        return CocSkillRules.correctedTotal(key, card.path(key + "_specialty").asText(), saved, recording);
+    }
+
+    static int cocSanityMaximum(String mythos) {
+        Integer score = cocCardNumber(mythos, 0, 99);
+        return 99 - (score == null ? 0 : score);
+    }
+
+    static Integer cocCardNumber(String raw, int min, int max) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            var number = new BigDecimal(raw.strip());
+            if (number.compareTo(BigDecimal.valueOf(min)) < 0 || number.compareTo(BigDecimal.valueOf(max)) > 0) return null;
+            return number.intValueExact();
+        } catch (NumberFormatException | ArithmeticException invalid) {
+            return null;
+        }
     }
 
     private static void add(List<Check> checks, String key, String label, String kind, Integer value) {

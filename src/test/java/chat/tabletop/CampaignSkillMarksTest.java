@@ -73,6 +73,31 @@ class CampaignSkillMarksTest {
                 CampaignPlaySessions.growthKey(new CharacterChecks.Check("customb","科学","cocSkill",40)));
     }
 
+    @Test void successfulBonusDiceCreditAndMythosDoNotMarkGrowth() {
+        var db = new MarkDatabase();
+        var service = new CampaignPlaySessions(db, new AccessCampaigns(), json, event -> {});
+        service.recordSuccess(3, 9, check(7,42,"spot_hidden","侦查","cocSkill","coc 50 regular +1",1),101);
+        service.recordSuccess(3, 9, check(7,42,"credit_rating","信用评级","cocSkill","coc 50 regular",1),102);
+        service.recordSuccess(3, 9, check(7,42,"cthulhu_mythos","克苏鲁神话","cocSkill","coc 50 regular",1),103);
+        assertTrue(db.marks.isEmpty());
+        service.recordSuccess(3, 9, check(7,42,"spot_hidden","侦查","cocSkill","coc 50 regular -1",1),104);
+        assertEquals(1, db.marks.size());
+    }
+
+    @Test void historicalRifleMarksCoalesceAndKeepTheirOriginalSources() {
+        var db = new MarkDatabase();
+        var service = new CampaignPlaySessions(db, new AccessCampaigns(), json, event -> {});
+        db.marks.put(List.of(3L,42L,"firearms_other_two"), Map.of("channelId",3L,"characterId",42L,"ownerId",9L,
+                "skillKey","firearms_other_two","skillLabel","射击②（步槍）"));
+        db.sources.put(List.of(3L,42L,"firearms_other_two",7L),101L);
+        service.recordSuccess(3, 9, check(8,42,"firearms_rifle_shotgun","射击：步枪 / 霰弹枪","cocSkill","coc 50 regular",1),102);
+        var marks = service.skillMarks(3, 9);
+        assertEquals(1, marks.size());
+        assertEquals("firearms_rifle_shotgun", marks.getFirst().get("skillKey"));
+        assertEquals(List.of(101L, 102L), ((List<?>) marks.getFirst().get("sources")).stream()
+                .map(row -> ((Map<?, ?>) row).get("messageId")).toList());
+    }
+
     @Test void ordinaryNamedMessageAndDedicatedCheckPersistMarksAfterMessageInsertion() {
         for (boolean dedicated : List.of(false, true)) {
             var db = new MarkDatabase();
@@ -115,8 +140,10 @@ class CampaignSkillMarksTest {
     }
 
     private static CampaignPlaySessions.CheckRoll check(long session,long character,String id,String label,String kind,String formula,int face) {
+        RuleDice dice = BuiltinRolls.parse(formula,size -> face);
+        int bonus = formula.startsWith("coc ") ? Integer.parseInt(dice.formula().substring(dice.formula().lastIndexOf(' ') + 1)) : 0;
         return new CampaignPlaySessions.CheckRoll(session,character,new CharacterChecks.Resolved(
-                BuiltinRolls.parse(formula,size -> face),new CharacterChecks.Check(id,label,kind,50)));
+                dice,new CharacterChecks.Check(id,label,kind,50),bonus));
     }
 
     private static class AccessCampaigns extends Campaigns {

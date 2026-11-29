@@ -1,19 +1,19 @@
 package chat.tabletop;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /** Rules for the standard editor. Imported character sheets keep their original accounting. */
 final class CocCreationRules {
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final String CREDIT = "credit_rating";
+    private static final String MYTHOS = "cthulhu_mythos";
     private static final String PRESET = "coc_occupation_preset";
-    private static final Map<String, Range> RANGES = loadRanges();
+    private static final Set<String> CHARACTERISTICS = Set.of("str", "con", "siz", "dex", "app", "int", "pow", "edu");
     // Pre-catalog template IDs, also understood by the card editor.
     private static final Map<String, Integer> ALIASES = Map.ofEntries(
             Map.entry("antiquarian",11), Map.entry("artist",15), Map.entry("athlete",17), Map.entry("author",18),
@@ -25,50 +25,182 @@ final class CocCreationRules {
             Map.entry("police-officer",92), Map.entry("private-investigator",93), Map.entry("professor",94),
             Map.entry("soldier",106), Map.entry("tribe-member",110), Map.entry("zealot",116));
 
-    private record Range(int min, int max) {}
     private record Credit(int total, int job, int personal, int base, int growth) {}
 
-    private static Map<String, Range> loadRanges() {
-        try (var input = Objects.requireNonNull(CocCreationRules.class.getResourceAsStream("/coc/occupations.json"))) {
-            var ranges = new HashMap<String, Range>();
-            for (var row : JSON.readTree(input).required("occupations")) {
-                var range = row.required("credit");
-                ranges.put(row.required("id").textValue(), new Range(range.required(0).intValue(), range.required(1).intValue()));
+    private record Ledger(Map<String, String> data, JsonNode bases, JsonNode parts, JsonNode interests, JsonNode choices, String rifle) {
+        static Ledger of(Map<String, String> data) {
+            var bases = metadata(data, CocSkillRules.BASES);
+            var parts = metadata(data, CocSkillRules.PARTS);
+            var interests = metadata(data, CocCustomSkills.INTEREST_ALLOCATIONS);
+            return new Ledger(data, bases, parts, interests, metadata(data, CocOccupationRules.CHOICES),
+                    CocSkillRules.rifleSource(data::get, bases, parts, interests));
+        }
+
+        Set<String> redundantRifles() {
+            var keys = new HashSet<String>();
+            if (!rifle.equals(CocSkillRules.RIFLE)) keys.add(CocSkillRules.RIFLE);
+            for (String key : CocSkillRules.FIREARM_SLOTS) {
+                if (!key.equals(rifle) && CocSkillRules.isRifle(key, specialty(key))) keys.add(key);
             }
-            return Map.copyOf(ranges);
-        } catch (IOException error) {
-            throw new IllegalStateException("无法加载职业的信用评级范围", error);
+            return keys;
+        }
+
+        String specialty(String key) { return data.getOrDefault(CharacterChecks.cocSpecialtyField(key), "").strip(); }
+        Integer total(String key) { return CharacterChecks.cocCardNumber(data.get(key), 0, 999); }
+        CocSkillRules.Recording recording(String key) { return CocSkillRules.recording(key, bases, parts, interests); }
+        boolean chosen(String key) { return CocOccupationRules.chosen(choices, key); }
+
+        int base(String key) { return Objects.requireNonNullElse(CharacterChecks.cocSkillBase(key, data::get), 0); }
+
+        CocSkillRules.Recording previousRecording(String key) {
+            var recording = recording(key);
+            Integer total = total(key);
+            if (total == null || CocSkillRules.correctedTotal(key, specialty(key), total, recording) != total) return recording;
+            int job = amount(recording.occupation());
+            int available = total - job - recording.interest();
+            if (available < amount(recording.base())) return recording;
+            int base = Math.min(available, recording.base() == null ? base(key) : recording.base());
+            return new CocSkillRules.Recording(recording.base() == null && base == base(key) ? null : base,
+                    job, recording.interest(), available - base);
+        }
+
+        Map<String, Integer> jobs(int credit) {
+            var jobs = new HashMap<String, Integer>();
+            var redundant = redundantRifles();
+            for (var part : parts.properties()) {
+                String key = part.getKey();
+                int job = amount(recording(key).occupation());
+                if (job > 0 && !redundant.contains(key)) jobs.put(key, job);
+            }
+            if (credit > 0) jobs.put(CREDIT, credit);
+            return jobs;
         }
     }
 
-    static void validate(Map<String, String> data, Map<String, String> previous) {
+    static void validate(Map<String, String> data, Map<String, String> previous, boolean creating) {
+        for (String key : CHARACTERISTICS) validateNumber(data, previous, key, 1, 999);
+        validateNumber(data, previous, "age", 15, 9_007_199_254_740_991L);
+        validateNumber(data, previous, "luck_initial", 0, 99);
+        validateNumber(data, previous, "movement_base", 0, Integer.MAX_VALUE);
+        var ledger = Ledger.of(data);
+        var prior = Ledger.of(previous);
         String supplied = data.get(CocCustomSkills.INTEREST_BUDGET);
         String saved = previous.get(CocCustomSkills.INTEREST_BUDGET);
         if (supplied != null && (saved == null || !supplied.strip().equals(saved.strip()))) throw ApiException.invalid("标准车卡的个人兴趣点总额由智力 × 2 自动计算");
         boolean sameInterest = !previous.isEmpty()
                 && previous.getOrDefault("int", "").strip().equals(data.getOrDefault("int", "").strip())
                 && Objects.equals(previous.get(CocCustomSkills.PRESET_INTEREST), data.get(CocCustomSkills.PRESET_INTEREST))
-                && metadata(data, CocCustomSkills.INTEREST_ALLOCATIONS).equals(metadata(previous, CocCustomSkills.INTEREST_ALLOCATIONS))
+                && ledger.interests.equals(prior.interests)
                 && customInterest(data).equals(customInterest(previous));
         if (sameInterest && saved != null) data.put(CocCustomSkills.INTEREST_BUDGET, saved);
         else data.remove(CocCustomSkills.INTEREST_BUDGET);
-        CocCustomSkills.validate(data, sameInterest);
+        CocCustomSkills.validate(data, sameInterest, ledger.redundantRifles(), previous);
+        validateSkills(ledger, prior, creating);
 
         String preset = preset(data);
-        var range = RANGES.get(preset);
-        var credit = credit(data, false);
-        var oldCredit = credit(previous, true);
-        if (!previous.isEmpty() && preset.equals(preset(previous)) && oldCredit.equals(credit)) return;
-        if (range == null && !preset.equals("custom") && !preset.isEmpty() && !preset.equals(preset(previous)))
+        String oldPreset = preset(previous);
+        var occupation = CocOccupationRules.find(preset);
+        if (occupation == null && !preset.equals("custom") && !preset.isEmpty() && !preset.equals(oldPreset))
             throw ApiException.invalid("请选择可用的职业模板或输入自定义职业");
+        var credit = credit(ledger, false);
+        var oldCredit = credit(prior, true);
+        boolean sameCredit = !previous.isEmpty() && preset.equals(oldPreset) && (oldCredit.equals(credit)
+                || credit.total() == oldCredit.total() && ledger.parts.path(CREDIT).equals(prior.parts.path(CREDIT))
+                && ledger.bases.path(CREDIT).equals(prior.bases.path(CREDIT)) && ledger.interests.path(CREDIT).equals(prior.interests.path(CREDIT)));
+        CocOccupationRules.validate(data, previous, preset, oldPreset, ledger.jobs(sameCredit ? oldCredit.job() : credit.job()), prior.jobs(oldCredit.job()),
+                customOccupation(data), customOccupation(previous));
+        if (sameCredit) return;
         if (credit.base() != oldCredit.base() || credit.growth() > oldCredit.growth())
             throw ApiException.invalid("标准车卡的信用评级用职业点和兴趣点填写");
         if (credit.total() != credit.job() + credit.personal() + credit.base() + credit.growth())
             throw ApiException.invalid("信用评级全值与分配点数不符");
-        if (range != null && credit.job() < range.min())
-            throw ApiException.invalid("信用评级至少需要 " + range.min() + " 个职业点，达到职业下限后可用兴趣点提高");
-        int max = range == null ? 99 : range.max();
+        if (occupation != null && credit.job() < occupation.minimumCredit())
+            throw ApiException.invalid("信用评级至少需要 " + occupation.minimumCredit() + " 个职业点，达到职业下限后可用兴趣点提高");
+        int max = occupation == null ? 99 : occupation.maximumCredit();
         if (credit.total() > max) throw ApiException.invalid("信用评级最高为 " + max + "%");
+    }
+
+    private static void validateNumber(Map<String, String> data, Map<String, String> previous, String key, long minimum, long maximum) {
+        String value = data.getOrDefault(key, "").strip();
+        if (value.isEmpty() || value.equals(previous.getOrDefault(key, "").strip())) return;
+        try {
+            if (!value.matches("[0-9]+")) throw new NumberFormatException();
+            long score = Long.parseLong(value);
+            if (score >= minimum && score <= maximum) return;
+        } catch (NumberFormatException invalid) {
+            // The range error covers non-integers and overflow.
+        }
+        if (key.equals("age")) throw ApiException.invalid("年龄须为 15 岁以上的有效整数");
+        throw ApiException.invalid("请为「" + key + "」填写 " + minimum + " 至 " + maximum + " 之间的整数");
+    }
+
+    private static void validateSkills(Ledger ledger, Ledger prior, boolean creating) {
+        var keys = new HashSet<>(ledger.data.keySet());
+        for (var field : List.of(ledger.bases, ledger.parts, ledger.interests)) field.fieldNames().forEachRemaining(keys::add);
+        for (var group : ledger.choices) for (var value : group) keys.add(value.asText());
+        var duplicates = new HashMap<String, Boolean>();
+        for (String key : keys) {
+            if (!CharacterChecks.isCocSkill(key) || key.equals(CREDIT)) continue;
+            Integer total = ledger.total(key);
+            var recording = ledger.recording(key);
+            var oldRecording = prior.previousRecording(key);
+            String specialty = ledger.specialty(key);
+            boolean unchanged = !prior.data.isEmpty() && specialty.equals(prior.specialty(key))
+                    && amount(recording.occupation()) <= amount(oldRecording.occupation())
+                    && amount(recording.growth()) <= amount(oldRecording.growth()) && recording.interest() <= oldRecording.interest()
+                    && (recording.base() == null || oldRecording.base() != null && recording.base() <= oldRecording.base())
+                    && (!ledger.chosen(key) || prior.chosen(key));
+
+            if (CocSkillRules.MODERN_SKILLS.containsKey(key) && CocSkillRules.isClassic(ledger.data.get("era"))
+                    && (CocSkillRules.historicalModernSkill(key, total, recording) || ledger.chosen(key))
+                    && !(unchanged && CocSkillRules.isClassic(prior.data.get("era")))) {
+                throw ApiException.invalid("「" + CharacterChecks.cocSkillLabel(key) + "」不适用于当前时代");
+            }
+            if (key.equals(MYTHOS)) {
+                if (amount(recording.occupation()) > 0 || recording.interest() > 0
+                        || ledger.bases.has(key) && !ledger.bases.path(key).equals(prior.bases.path(key))) {
+                    throw ApiException.invalid("克苏鲁神话不能分配职业点或兴趣点，也不能设置基础值");
+                }
+                if (creating && (amount(total) > 0 || amount(recording.growth()) > 0)) throw ApiException.invalid("新调查员的克苏鲁神话从 0 开始");
+                if (amount(total) > 99 && !Objects.equals(total, prior.total(key))) throw ApiException.invalid("克苏鲁神话最高为 99%");
+            }
+            if (ledger.parts.has(key) && recording.occupation() == null || ledger.bases.has(key) && recording.base() == null) {
+                throw ApiException.invalid("请填写有效的技能点数明细");
+            }
+            int computed = Objects.requireNonNullElseGet(recording.base(), () -> ledger.base(key)) + recording.allocated();
+            String rawTotal = ledger.data.getOrDefault(key, "");
+            boolean sameTotal = !prior.data.isEmpty() && (rawTotal.equals(prior.data.get(key)) || total != null && total.equals(prior.total(key)));
+            if (!sameTotal && (total == null && (!rawTotal.isBlank() || recording.hasAllocation() || recording.base() != null)
+                    || total != null && total != computed)) throw ApiException.invalid("「" + CharacterChecks.cocSkillLabel(key) + "」的全值与点数明细不符");
+            if (recording.base() != null && !Objects.equals(recording.base(), oldRecording.base()) && !sameTotal) {
+                throw ApiException.invalid("「" + CharacterChecks.cocSkillLabel(key) + "」的基础值由规则决定");
+            }
+
+            if (CharacterChecks.cocSkillNeedsSpecialty(key)) {
+                if (specialty.isEmpty()) {
+                    if (!unchanged && (recording.hasAllocation() || recording.base() != null || ledger.chosen(key))) throw ApiException.invalid("请填写技能专长名称");
+                } else validateSpecialty(duplicates, key, specialty, unchanged);
+            } else if (key.equals(CocSkillRules.RIFLE) && (total != null || recording.hasAllocation() || recording.base() != null)) {
+                validateSpecialty(duplicates, "firearms_other", "步枪 / 霰弹枪", unchanged && prior.total(key) != null);
+            }
+        }
+    }
+
+    private static void validateSpecialty(Map<String, Boolean> duplicates, String key, String specialty, boolean unchanged) {
+        String group = key.replaceFirst("_(?:two|three)$", "");
+        String name = CocSkillRules.normalize(CocSkillRules.specialtyName(key, specialty));
+        if (!unchanged && (group.equals("fighting_other") && Set.of("斗殴", "鬥毆", "brawl", "brawling").contains(name)
+                || group.equals("firearms_other") && Set.of("手枪", "手槍", "handgun", "pistol").contains(name))) {
+            throw ApiException.invalid("「" + specialty + "」已有固定技能栏");
+        }
+        Boolean previous = duplicates.putIfAbsent(group + ":" + name, unchanged);
+        if (previous != null && (!previous || !unchanged)) throw ApiException.invalid("技能专长「" + specialty + "」重复");
+    }
+
+    private static int amount(Integer value) { return value == null ? 0 : value; }
+
+    private static int customOccupation(Map<String, String> data) {
+        return CocCustomSkills.read(data.get(CocCustomSkills.FIELD)).stream().mapToInt(CocCustomSkills.Skill::occupation).sum();
     }
 
     private static String preset(Map<String, String> data) {
@@ -87,15 +219,7 @@ final class CocCreationRules {
     }
 
     private static JsonNode metadata(Map<String, String> data, String key) {
-        String raw = data.get(key);
-        if (raw == null || raw.isBlank()) return JSON.createObjectNode();
-        try {
-            var node = JSON.readTree(raw);
-            if (node != null && node.isObject()) return node;
-        } catch (JsonProcessingException invalid) {
-            // Older sheets may have opaque authoring metadata. Their canonical total remains authoritative.
-        }
-        return JSON.createObjectNode();
+        return CocSkillRules.metadata(data.get(key));
     }
 
     private static int skillNumber(JsonNode node) {
@@ -104,16 +228,13 @@ final class CocCreationRules {
         throw ApiException.invalid("信用评级点数须为有效整数");
     }
 
-    private static Credit credit(Map<String, String> data, boolean historical) {
-        int total;
-        String raw = data.getOrDefault(CREDIT, "").strip();
-        try { total = raw.isEmpty() ? 0 : Integer.parseInt(raw); }
-        catch (NumberFormatException invalid) { throw ApiException.invalid("信用评级须为有效整数"); }
-        if (total < 0 || total > 999) throw ApiException.invalid("信用评级须为有效整数");
-        var parts = metadata(data, "coc_skill_parts");
-        var pair = parts.path(CREDIT);
-        int personal = skillNumber(metadata(data, CocCustomSkills.INTEREST_ALLOCATIONS).path(CREDIT));
-        int base = skillNumber(metadata(data, "coc_skill_bases").path(CREDIT));
+    private static Credit credit(Ledger ledger, boolean historical) {
+        Integer saved = ledger.total(CREDIT);
+        if (saved == null && !historical && !ledger.data.getOrDefault(CREDIT, "").isBlank()) throw ApiException.invalid("信用评级须为有效整数");
+        int total = amount(saved);
+        var pair = ledger.parts.path(CREDIT);
+        int personal = skillNumber(ledger.interests.path(CREDIT));
+        int base = skillNumber(ledger.bases.path(CREDIT));
         int job = 0;
         int growth = 0;
         if (!pair.isMissingNode()) {
@@ -127,11 +248,10 @@ final class CocCreationRules {
         } else if (historical) {
             base = Math.min(base, Math.max(0, total - personal));
             int remaining = Math.max(0, total - base - personal);
-            int allocated = 0;
-            for (var entry : parts) if (entry.isArray()) allocated += entry.path(0).asInt(0);
+            int allocated = ledger.jobs(0).values().stream().mapToInt(Integer::intValue).sum();
             // Same classification as readCocSkillPoints for sheets predating explicit point splits.
-            String budget = data.getOrDefault("occupation_points", "").strip();
-            if (budget.matches("[0-9]{1,3}") && remaining + allocated <= Integer.parseInt(budget)) job = remaining;
+            Long budget = CocOccupationRules.declaredBudget(ledger.data);
+            if (budget != null && remaining + allocated <= budget) job = remaining;
             else growth = remaining;
         }
         return new Credit(total, job, personal, base, growth);

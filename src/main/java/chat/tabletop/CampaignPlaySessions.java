@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.*;
 @Service
 class CampaignPlaySessions {
     private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "armor_current", "movement_current", "cash_current", "ammo_current", "conditions");
+    private static final List<String> COC_SANITY = List.of("san_current", "san_session_start");
     private static final Set<String> DND = Set.of("hitPoints", "temporaryHitPoints", "remainingHitDice", "heroicInspiration", "deathSaveSuccesses", "deathSaveFailures", "exhaustion", "conditions", "pactSlotsRemaining", "spellSlots1Remaining", "spellSlots2Remaining", "spellSlots3Remaining", "spellSlots4Remaining", "spellSlots5Remaining", "spellSlots6Remaining", "spellSlots7Remaining", "spellSlots8Remaining", "spellSlots9Remaining");
     private static final String SESSION = "id,started_at,ended_at";
     private static final String CHARACTERS = """
@@ -96,7 +97,15 @@ class CampaignPlaySessions {
         var scope=scope(channel, actor, true, false);
         var run = db.one("SELECT ended_at FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
         if (run.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能修改人物状态");
-        var card = db.one("SELECT system_key AS system FROM character_sheets WHERE id=? AND owner_id=?", character, actor);
+        var card = db.one("""
+                SELECT c.system_key AS system,COALESCE(r.sheet_data,c.sheet_data)->>'cthulhu_mythos' AS mythos
+                FROM character_sheets c
+                LEFT JOIN campaign_sessions cs ON cs.channel_id=?
+                LEFT JOIN campaign_character_bindings b ON b.channel_id=cs.channel_id AND b.user_id=c.owner_id
+                    AND b.system=cs.rule_system AND b.character_id=c.id
+                LEFT JOIN character_sheet_revisions r ON r.character_id=b.character_id AND r.revision=b.revision
+                WHERE c.id=? AND c.owner_id=?
+                """, channel, character, actor);
         String system = (String) card.get("system");
         if (!"COC7".equals(system) && !"DND2024".equals(system)) throw ApiException.invalid("场次仅支持 COC7 和 DND2024 人物卡");
         if (scope.get("ruleSystem")!=null && !system.equals(scope.get("ruleSystem"))) throw ApiException.invalid("请选择符合本团规则的角色卡");
@@ -104,8 +113,13 @@ class CampaignPlaySessions {
         if (binding!=null && binding.longValue()!=character) throw ApiException.invalid("请使用本团已选定的出场角色更新场次状态");
         if (!input.isObject() || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToInt() || input.path("revision").intValue()<0) throw ApiException.invalid("请提供有效的状态版本");
         int revision=input.path("revision").intValue();
+        var next = validateValues(system, input.get("values"));
         String values;
-        try { values=json.writeValueAsString(validateValues(system, input.get("values"))); }
+        try {
+            if ("COC7".equals(system)) checkSanitySave(channel, actor, session, character, revision, next,
+                    CharacterChecks.cocSanityMaximum((String) card.get("mythos")));
+            values=json.writeValueAsString(next);
+        }
         catch (JsonProcessingException error) { throw new IllegalStateException(error); }
         int changed;
         if (revision==0) {
@@ -116,6 +130,23 @@ class CampaignPlaySessions {
         if (changed==0) throw new ApiException(409,"人物状态已更新，请刷新后重试");
         if (binding!=null) CampaignCharacterBindings.syncActive(db,channel,actor,character);
         return decode(db.one(CHARACTERS+" WHERE p.session_id=? AND p.channel_id=? AND p.character_id=? AND p.owner_id=?", session, channel, character, actor));
+    }
+
+    private void checkSanitySave(long channel, long actor, long session, long character, int revision,
+                                 Map<String, String> values, int maximum) throws JsonProcessingException {
+        var overLimit = COC_SANITY.stream().filter(key -> Integer.parseInt(values.getOrDefault(key, "0")) > maximum).toList();
+        if (overLimit.isEmpty()) return;
+        if (revision > 0) {
+            var row = db.find("""
+                    SELECT state_values::text AS values FROM campaign_play_characters
+                    WHERE session_id=? AND channel_id=? AND character_id=? AND owner_id=? AND revision=?
+                    """, session, channel, character, actor, revision)
+                    .orElseThrow(() -> new ApiException(409, "人物状态已更新，请刷新后重试"));
+            var previous = json.readTree((String) row.get("values"));
+            if (overLimit.stream().allMatch(key -> Integer.valueOf(values.get(key))
+                    .equals(CharacterChecks.cocCardNumber(previous.path(key).asText(), 0, 99)))) return;
+        }
+        throw ApiException.invalid("理智不能超过当前角色卡的上限 " + maximum);
     }
 
     @Transactional(readOnly=true)
@@ -199,6 +230,7 @@ class CampaignPlaySessions {
     // A failed roll never touches existing marks; retries/repeated successes use unique keys.
     void recordSuccess(long channel, long actor, CheckRoll roll, long message) {
         if (roll == null || !"cocSkill".equals(roll.result().check().kind())
+                || roll.result().bonusDice() > 0 || Set.of("credit_rating", "cthulhu_mythos").contains(roll.result().check().id())
                 || roll.result().dice().outcome() == null || !roll.result().dice().outcome().endsWith("检定通过")) return;
         var check = roll.result().check();
         String skillKey = growthKey(check);
@@ -215,9 +247,14 @@ class CampaignPlaySessions {
 
     static String growthKey(CharacterChecks.Check check) {
         // Legacy free-text rows have ordinal IDs; retain identity if those lines move.
-        return check.id().matches("extra[0-9]+")
-                ? "legacy:" + check.label().replaceAll("(?U)\\s+", " ").strip().toLowerCase(java.util.Locale.ROOT)
-                : check.id();
+        if (check.id().matches("extra[0-9]+"))
+            return "legacy:" + check.label().replaceAll("(?U)\\s+", " ").strip().toLowerCase(java.util.Locale.ROOT);
+        if (CocSkillRules.FIREARM_SLOTS.contains(check.id())) {
+            int start = check.label().indexOf('（');
+            if (start >= 0 && check.label().endsWith("）")
+                    && CocSkillRules.isRifle(check.id(), check.label().substring(start + 1, check.label().length() - 1))) return CocSkillRules.RIFLE;
+        }
+        return check.id();
     }
 
     @Transactional(readOnly=true)
@@ -236,10 +273,14 @@ class CampaignPlaySessions {
                 """, channel, actor);
         var marks = new LinkedHashMap<List<Object>,Map<String,Object>>();
         for (var row : rows) {
-            var key = List.of(row.get("characterId"), row.get("skillKey"));
+            String savedKey = (String) row.get("skillKey");
+            String label = (String) row.get("skillLabel");
+            String skillKey = growthKey(new CharacterChecks.Check(savedKey, label, "cocSkill", 0));
+            var key = List.of(row.get("characterId"), skillKey);
             var mark = marks.computeIfAbsent(key, ignored -> {
                 var entry = new LinkedHashMap<String,Object>();
-                for (String field : List.of("characterId", "name", "skillKey", "skillLabel", "markedAt")) entry.put(field, row.get(field));
+                for (String field : List.of("characterId", "name", "skillLabel", "markedAt")) entry.put(field, row.get(field));
+                entry.put("skillKey", skillKey);
                 entry.put("sources", new java.util.ArrayList<Map<String,Object>>());
                 return entry;
             });
@@ -247,7 +288,7 @@ class CampaignPlaySessions {
                 var source = new LinkedHashMap<String,Object>();
                 for (String field : List.of("sessionId", "messageId", "sourceMarkedAt", "startedAt", "endedAt")) source.put(field, row.get(field));
                 @SuppressWarnings("unchecked") var sources = (List<Map<String,Object>>) mark.get("sources");
-                sources.add(source);
+                if (sources.stream().noneMatch(existing -> existing.get("sessionId").equals(source.get("sessionId")))) sources.add(source);
             }
         }
         return List.copyOf(marks.values());

@@ -122,6 +122,31 @@ class PersonalCharactersTest {
     }
 
     @Test
+    void standardCreationDistinguishesANewCardFromAnExistingBlankSheet() {
+        var db = new CardDatabase() {
+            private String data = "{}";
+
+            @Override Map<String, Object> one(String sql, Object... args) {
+                var row = super.one(sql, args);
+                row.put("data", data);
+                return row;
+            }
+
+            @Override int update(String sql, Object... args) {
+                super.update(sql, args);
+                data = (String) args[1];
+                return 1;
+            }
+        };
+        var cards = new PersonalCharacters(db, json);
+        var data = json.createObjectNode().put("cthulhu_mythos", "8").put("coc_skill_parts", "{\"cthulhu_mythos\":[0,8]}");
+        var input = new PersonalCharacters.SheetInput("Investigator", "COC7", 3, data, null, true);
+        assertInvalid(() -> cards.create(9, input));
+        var updated = (com.fasterxml.jackson.databind.JsonNode) cards.update(9, 42, input).get("data");
+        assertEquals("8", updated.path("cthulhu_mythos").asText());
+    }
+
+    @Test
     void validatesCustomSkillTotalsAndReservesInterestSpentByPreset() {
         String custom = """
                 [{"id":"a1","name":"古籍修复","base":5,"occupation":50,"interest":10,"career":true}]
