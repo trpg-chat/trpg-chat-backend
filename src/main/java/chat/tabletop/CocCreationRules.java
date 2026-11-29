@@ -27,36 +27,17 @@ final class CocCreationRules {
 
     private record Credit(int total, int job, int personal, int base, int growth) {}
 
-    private record Ledger(Map<String, String> data, JsonNode bases, JsonNode parts, JsonNode interests, JsonNode choices, String rifle) {
+    private record Ledger(Map<String, String> data, JsonNode bases, JsonNode parts, JsonNode interests, JsonNode choices,
+                          CocSkillRules.SpecialtySelection specialties) {
         static Ledger of(Map<String, String> data) {
             var bases = metadata(data, CocSkillRules.BASES);
             var parts = metadata(data, CocSkillRules.PARTS);
             var interests = metadata(data, CocCustomSkills.INTEREST_ALLOCATIONS);
             return new Ledger(data, bases, parts, interests, metadata(data, CocOccupationRules.CHOICES),
-                    CocSkillRules.rifleSource(data::get, bases, parts, interests));
+                    CocSkillRules.selectSpecialties(data::get, bases, parts, interests));
         }
 
-        Set<String> redundantRifles() {
-            var keys = new HashSet<String>();
-            if (!rifle.equals(CocSkillRules.RIFLE)) keys.add(CocSkillRules.RIFLE);
-            for (String key : CocSkillRules.FIREARM_SLOTS) {
-                if (!key.equals(rifle) && CocSkillRules.isRifle(key, specialty(key))) keys.add(key);
-            }
-            return keys;
-        }
-
-        Set<String> rifleRecords() {
-            var keys = new HashSet<String>();
-            String key = CocSkillRules.RIFLE;
-            var fixed = recording(key);
-            if (total(key) != null || fixed.hasAllocation() || fixed.base() != null) keys.add(key);
-            for (String slot : CocSkillRules.FIREARM_SLOTS) {
-                if (CocSkillRules.isRifle(slot, specialty(slot))) keys.add(slot);
-            }
-            return keys;
-        }
-
-        boolean keepsRifleRecord(String key, Ledger prior) {
+        boolean keepsRecord(String key, Ledger prior) {
             String specialtyField = CharacterChecks.cocSpecialtyField(key);
             return Objects.equals(data.get(key), prior.data.get(key))
                     && Objects.equals(data.get(specialtyField), prior.data.get(specialtyField))
@@ -97,11 +78,10 @@ final class CocCreationRules {
 
         Map<String, Integer> jobs(int credit) {
             var jobs = new HashMap<String, Integer>();
-            var redundant = redundantRifles();
             for (var part : parts.properties()) {
                 String key = part.getKey();
                 int job = amount(recording(key).occupation());
-                if (job > 0 && !redundant.contains(key)) jobs.put(key, job);
+                if (job > 0 && !specialties.redundant(key)) jobs.put(key, job);
             }
             if (credit > 0) jobs.put(CREDIT, credit);
             return jobs;
@@ -125,8 +105,10 @@ final class CocCreationRules {
                 && customInterest(data).equals(customInterest(previous));
         if (sameInterest && saved != null) data.put(CocCustomSkills.INTEREST_BUDGET, saved);
         else data.remove(CocCustomSkills.INTEREST_BUDGET);
-        validateRifles(ledger, prior);
-        CocCustomSkills.validate(data, sameInterest, ledger.redundantRifles(), previous);
+        validateDuplicateSpecialties(ledger, prior);
+        var redundant = new HashSet<String>();
+        for (String key : ledger.specialties.identities().keySet()) if (ledger.specialties.redundant(key)) redundant.add(key);
+        CocCustomSkills.validate(data, sameInterest, redundant, previous);
         validateSkills(ledger, prior, creating);
 
         String preset = preset(data);
@@ -170,9 +152,9 @@ final class CocCreationRules {
         var keys = new HashSet<>(ledger.data.keySet());
         for (var field : List.of(ledger.bases, ledger.parts, ledger.interests)) field.fieldNames().forEachRemaining(keys::add);
         for (var group : ledger.choices) for (var value : group) keys.add(value.asText());
-        var duplicates = new HashMap<String, Boolean>();
         for (String key : keys) {
-            if (!CharacterChecks.isCocSkill(key) || key.equals(CREDIT)) continue;
+            if (!CharacterChecks.isCocSkill(key) || key.equals(CREDIT)
+                    || ledger.specialties.redundant(key) && ledger.keepsRecord(key, prior)) continue;
             Integer total = ledger.total(key);
             var recording = ledger.recording(key);
             var oldRecording = prior.previousRecording(key);
@@ -201,46 +183,48 @@ final class CocCreationRules {
             }
             int computed = Objects.requireNonNullElseGet(recording.base(), () -> ledger.base(key)) + recording.allocated();
             String rawTotal = ledger.data.getOrDefault(key, "");
-            boolean sameTotal = !prior.data.isEmpty() && (rawTotal.equals(prior.data.get(key)) || total != null && total.equals(prior.total(key)));
+            boolean sameTotal = !prior.data.isEmpty() && (Objects.equals(ledger.data.get(key), prior.data.get(key))
+                    || total != null && total.equals(prior.total(key)));
             if (!sameTotal && (total == null && (!rawTotal.isBlank() || recording.hasAllocation() || recording.base() != null)
                     || total != null && total != computed)) throw ApiException.invalid("「" + CharacterChecks.cocSkillLabel(key) + "」的全值与点数明细不符");
             if (recording.base() != null && !Objects.equals(recording.base(), oldRecording.base()) && !sameTotal) {
                 throw ApiException.invalid("「" + CharacterChecks.cocSkillLabel(key) + "」的基础值由规则决定");
             }
 
-            if (CharacterChecks.cocSkillNeedsSpecialty(key)) {
-                if (specialty.isEmpty()) {
-                    if (!unchanged && (recording.hasAllocation() || recording.base() != null || ledger.chosen(key))) throw ApiException.invalid("请填写技能专长名称");
-                } else if (!CocSkillRules.isRifle(key, specialty)) validateSpecialty(duplicates, key, specialty, unchanged);
+            if (CharacterChecks.cocSkillNeedsSpecialty(key) && CocSkillRules.normalize(specialty).isEmpty()
+                    && !unchanged && (recording.hasAllocation() || recording.base() != null || ledger.chosen(key))) {
+                throw ApiException.invalid("请填写技能专长名称");
             }
         }
     }
 
-    private static void validateRifles(Ledger ledger, Ledger prior) {
-        var current = ledger.rifleRecords();
-        var historical = prior.rifleRecords();
-        if (historical.size() <= 1) {
-            if (current.size() > 1) throw ApiException.invalid("技能专长「步枪 / 霰弹枪」重复");
-            return;
-        }
-        if (!current.equals(historical)) throw ApiException.invalid("请保留原有的步枪 / 霰弹枪技能栏");
-        if (!ledger.rifle.equals(prior.rifle)) throw ApiException.invalid("该分配会使旧重复记录成为当前步枪 / 霰弹枪技能，请调整点数");
-        for (String key : historical) {
-            if (!key.equals(prior.rifle) && !ledger.keepsRifleRecord(key, prior)) {
-                throw ApiException.invalid("请保留旧的步枪 / 霰弹枪重复记录");
+    private static void validateDuplicateSpecialties(Ledger ledger, Ledger prior) {
+        var groups = new HashSet<>(ledger.specialties.records().keySet());
+        groups.addAll(prior.specialties.records().keySet());
+        for (String id : groups) {
+            var current = presentRecords(ledger, id);
+            var historical = presentRecords(prior, id);
+            if (current.size() <= 1 && historical.size() <= 1) continue;
+            var source = ledger.specialties.sources().get(id);
+            var saved = prior.specialties.sources().get(id);
+            var named = source == null ? saved : source;
+            String name = CocSkillRules.canonicalSpecialty(named.key(), named.name());
+            if (historical.size() <= 1) throw ApiException.invalid("技能专长「" + name + "」重复");
+            if (!current.equals(historical)) throw ApiException.invalid("请保留原有的「" + name + "」技能栏");
+            if (!source.key().equals(saved.key())) {
+                throw ApiException.invalid("该分配会使旧重复记录成为当前「" + name + "」技能，请调整点数");
+            }
+            for (String key : historical) {
+                if (!key.equals(saved.key()) && !ledger.keepsRecord(key, prior)) {
+                    throw ApiException.invalid("请保留「" + name + "」的旧重复记录");
+                }
             }
         }
     }
 
-    private static void validateSpecialty(Map<String, Boolean> duplicates, String key, String specialty, boolean unchanged) {
-        String group = key.replaceFirst("_(?:two|three)$", "");
-        String name = CocSkillRules.normalize(CocSkillRules.specialtyName(key, specialty));
-        if (!unchanged && (group.equals("fighting_other") && Set.of("斗殴", "鬥毆", "brawl", "brawling").contains(name)
-                || group.equals("firearms_other") && Set.of("手枪", "手槍", "handgun", "pistol").contains(name))) {
-            throw ApiException.invalid("「" + specialty + "」已有固定技能栏");
-        }
-        Boolean previous = duplicates.putIfAbsent(group + ":" + name, unchanged);
-        if (previous != null && (!previous || !unchanged)) throw ApiException.invalid("技能专长「" + specialty + "」重复");
+    private static List<String> presentRecords(Ledger ledger, String id) {
+        return ledger.specialties.records().getOrDefault(id, List.of()).stream()
+                .filter(CocSkillRules.SpecialtyRecord::present).map(CocSkillRules.SpecialtyRecord::key).toList();
     }
 
     private static int amount(Integer value) { return value == null ? 0 : value; }

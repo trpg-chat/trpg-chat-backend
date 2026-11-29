@@ -159,9 +159,12 @@ final class CharacterChecks {
     }
 
     private static String specialtyIdentity(String id, String specialty) {
-        if (CocSkillRules.isRifle(id, specialty)) return CocSkillRules.RIFLE;
-        String group = "language_own".equals(id) ? "language_other" : id.replaceFirst("_(?:two|three)$", "");
-        String name = CocSkillRules.normalize(CocSkillRules.specialtyName(id, specialty));
+        String group = "language_own".equals(id) ? "language_other" : CocSkillRules.group(id);
+        if (CocSkillRules.multiSlot(group)) {
+            String canonical = CocSkillRules.specialtyKey(group, specialty);
+            if (canonical.length() <= group.length() + 161) return canonical;
+        }
+        String name = CocSkillRules.normalize(specialty);
         if (name.length() <= 160) return group + ":" + name;
         // Imported names can exceed the maximum indexed text length in PostgreSQL.
         try {
@@ -170,6 +173,13 @@ final class CharacterChecks {
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
+    }
+
+    static String canonicalGrowthIdentity(String key) {
+        int separator = key.indexOf(':');
+        if (separator < 0) return key;
+        String group = key.substring(0, separator);
+        return CocSkillRules.multiSlot(group) ? CocSkillRules.specialtyKey(group, key.substring(separator + 1)) : key;
     }
 
     static String cocSkillLabel(String key) {
@@ -209,17 +219,18 @@ final class CharacterChecks {
             add(checks, key, label, "cocSkill", skillScore(card, key, cocSkillBase(key, value),
                     CocSkillRules.recording(key, bases, parts, interest)));
         }
-        String rifle = CocSkillRules.rifleSource(value, bases, parts, interest);
+        var specialties = CocSkillRules.selectSpecialties(value, bases, parts, interest);
         for (var skill : COC_SKILLS) {
             String key = skill.key();
-            if (CocSkillRules.RIFLE.equals(key)) {
-                var score = skillScore(card, rifle, 25, CocSkillRules.recording(rifle, bases, parts, interest));
+            if (!key.equals(specialties.checkKey(key))) continue;
+            String source = specialties.sourceKey(key);
+            if (!key.equals(source)) {
+                var score = skillScore(card, source, cocSkillBase(source, value), CocSkillRules.recording(source, bases, parts, interest));
                 add(checks, key, skill.label(), "cocSkill", score);
                 continue;
             }
             String specialty = value.apply(key + "_specialty").strip();
-            if (skill.specialty() && specialty.isEmpty()) continue;
-            if (CocSkillRules.isRifle(key, specialty)) continue;
+            if (skill.specialty() && CocSkillRules.normalize(specialty).isEmpty()) continue;
             var recorded = CocSkillRules.recording(key, bases, parts, interest);
             if (classic && CocSkillRules.MODERN_SKILLS.containsKey(key)
                     && !CocSkillRules.historicalModernSkill(key, cocCardNumber(value.apply(key), 0, 999), recorded)) continue;
@@ -294,7 +305,7 @@ final class CharacterChecks {
             throw new ApiException(409, "卡面或场次状态已更新，请重新核对检定数值");
         }
         String id = request.checkId();
-        if ("COC7".equals(context.system()) && CocSkillRules.isRifle(id, context.card().path(id + "_specialty").asText())) id = CocSkillRules.RIFLE;
+        if ("COC7".equals(context.system())) id = cocSpecialties(context.card()).checkKey(id);
         String checkId = id;
         var check = preview.checks().stream().filter(item -> item.id().equals(checkId)).findFirst()
                 .orElseThrow(() -> ApiException.invalid("该角色当前无法使用此检定"));
@@ -310,12 +321,13 @@ final class CharacterChecks {
     }
 
     static Resolved rollNamedResolved(Context context, String expression, IntUnaryOperator roller) {
+        var specialties = "COC7".equals(context.system()) ? cocSpecialties(context.card()) : null;
         Check matched = null;
         int length = 0;
         boolean ambiguous = false;
         for (var check : preview(context).checks()) {
-            for (String label : checkNames(context, check)) {
-                if (!expression.startsWith(label)
+            for (String label : checkNames(context, check, specialties)) {
+                if (!expression.regionMatches(specialties != null, 0, label, 0, label.length())
                         || (expression.length() > label.length() && !Character.isWhitespace(expression.charAt(label.length())))) continue;
                 if (label.length() > length) {
                     matched = check;
@@ -332,9 +344,23 @@ final class CharacterChecks {
         return resolve(context, matched, namedRequest(matched, options), roller);
     }
 
-    private static List<String> checkNames(Context context, Check check) {
+    private static CocSkillRules.SpecialtySelection cocSpecialties(JsonNode card) {
+        return CocSkillRules.selectSpecialties(key -> card.path(key).asText(),
+                CocSkillRules.metadata(card.path(CocSkillRules.BASES).asText()),
+                CocSkillRules.metadata(card.path(CocSkillRules.PARTS).asText()),
+                CocSkillRules.metadata(card.path(CocCustomSkills.INTEREST_ALLOCATIONS).asText()));
+    }
+
+    private static List<String> checkNames(Context context, Check check, CocSkillRules.SpecialtySelection specialties) {
         List<String> names = new ArrayList<>(List.of(check.id(), check.commandName(), check.label()));
-        if (!"COC7".equals(context.system())) return names;
+        if (specialties == null) return names;
+        for (var record : specialties.copies(check.id())) {
+            if (cocSkillNeedsSpecialty(record.key())) {
+                names.add(record.key());
+                names.add(cocSkillLabel(record.key()) + "（" + singleLine(record.name(), 60) + "）");
+            }
+            addSpecialtyNames(names, record.key(), record.name());
+        }
         switch (check.id()) {
             case "charm" -> names.addAll(List.of("魅惑", "取悅"));
             case "drive_auto" -> names.addAll(List.of("驾驶汽车", "汽車駕駛", "駕駛汽車", "驾车", "駕車"));
@@ -342,18 +368,29 @@ final class CharacterChecks {
                 String specialty = singleLine(context.card().path("pilot_specialty").asText(), 60);
                 names.addAll(List.of("驾驶", "駕駛", "驾驶：" + specialty, "驾驶:" + specialty, "驾驶：飞行器（" + specialty + "）"));
             }
-            case CocSkillRules.RIFLE -> {
-                names.addAll(List.of("射击：步枪/霰弹枪", "步枪 / 霰弹枪", "步枪/霰弹枪", "步枪", "霰弹枪"));
-                for (String slot : CocSkillRules.FIREARM_SLOTS) {
-                    String specialty = context.card().path(slot + "_specialty").asText().strip();
-                    if (!CocSkillRules.isRifle(slot, specialty)) continue;
-                    names.add(slot);
-                    names.add(cocSkillLabel(slot) + "（" + singleLine(specialty, 60) + "）");
-                }
-            }
+            case CocSkillRules.RIFLE -> names.addAll(List.of("射击：步枪/霰弹枪", "步枪 / 霰弹枪", "步枪/霰弹枪", "步枪", "霰弹枪"));
+            case "fighting_brawl" -> names.addAll(List.of("斗殴", "鬥毆"));
+            case "firearms_handgun" -> names.addAll(List.of("手枪", "手槍"));
             default -> { }
         }
         return names;
+    }
+
+    private static void addSpecialtyNames(List<String> names, String key, String text) {
+        String group = CocSkillRules.group(key);
+        List<String> labels = switch (group) {
+            case "fighting_other" -> List.of("格斗", "格鬥");
+            case "firearms_other" -> List.of("射击", "射擊");
+            case "art_craft" -> List.of("技艺", "技藝", "艺术 / 手艺");
+            case "science" -> List.of("科学", "科學");
+            case "language_other" -> List.of("外语", "外語");
+            default -> List.of();
+        };
+        for (String name : List.of(text, CocSkillRules.specialtyName(key, text))) {
+            String shown = singleLine(name, 60);
+            for (String label : labels) names.addAll(List.of(label + "（" + shown + "）", label + "(" + shown + ")",
+                    label + "：" + shown, label + ":" + shown));
+        }
     }
 
     static boolean startsWithHan(String value) {
@@ -460,16 +497,7 @@ final class CharacterChecks {
     }
 
     private static Integer skillScore(JsonNode card, String key, Integer base, CocSkillRules.Recording recording) {
-        String raw = card.path(key).asText();
-        if (raw.isBlank()) {
-            Integer recordedBase = recording.base() == null ? base : recording.base();
-            if (recordedBase == null && !recording.hasAllocation()) return null;
-            int total = Objects.requireNonNullElse(recordedBase, 0) + recording.allocated();
-            return total <= 999 ? total : null;
-        }
-        Integer saved = cocCardNumber(raw, 0, 999);
-        if (saved == null) return null;
-        return CocSkillRules.correctedTotal(key, card.path(key + "_specialty").asText(), saved, recording);
+        return CocSkillRules.score(key, card.path(key + "_specialty").asText(), card.path(key).asText(), base, recording);
     }
 
     static int cocSanityMaximum(String mythos) {

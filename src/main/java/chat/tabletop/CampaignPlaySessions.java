@@ -372,10 +372,11 @@ class CampaignPlaySessions {
     @Transactional
     void correctMark(long channel, long actor, long session, long character, String skillKey, Boolean marked) {
         scope(channel, actor, true, true);
+        String canonical = CharacterChecks.canonicalGrowthIdentity(skillKey);
         var skill = keeperMarks(channel, session).stream().filter(target -> target.characterId() == character)
-                .flatMap(target -> target.skills().stream()).filter(item -> item.editable() && item.skillKey().equals(skillKey)).findFirst()
+                .flatMap(target -> target.skills().stream()).filter(item -> item.editable() && item.skillKey().equals(canonical)).findFirst()
                 .orElseThrow(() -> ApiException.invalid("请选择该角色本场可裁定的成长技能"));
-        growth.correct(channel, session, new CampaignCocGrowth.Correction(character, skillKey, skill.skillLabel(), marked));
+        growth.correct(channel, session, new CampaignCocGrowth.Correction(character, canonical, skill.skillLabel(), marked));
         events.publishEvent(new Tabletop.Changed(channel));
     }
 

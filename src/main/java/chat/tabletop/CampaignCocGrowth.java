@@ -212,17 +212,27 @@ final class CampaignCocGrowth {
     }
 
     void correct(long channel, long session, Correction correction) {
+        var matching = db.rows("""
+                SELECT skill_key,marked FROM campaign_coc_growth_decisions
+                WHERE channel_id=? AND session_id=? AND character_id=? ORDER BY decided_at DESC,skill_key DESC
+                """, channel, session, correction.characterId()).stream()
+                .filter(row -> correction.skillKey().equals(CharacterChecks.canonicalGrowthIdentity((String) row.get("skillKey"))))
+                .toList();
         if (correction.marked() == null) {
-            db.update("""
-                    DELETE FROM campaign_coc_growth_decisions WHERE channel_id=? AND session_id=? AND character_id=? AND skill_key=?
-                    """, channel, session, correction.characterId(), correction.skillKey());
+            for (var decision : matching) {
+                db.update("""
+                        DELETE FROM campaign_coc_growth_decisions WHERE channel_id=? AND session_id=? AND character_id=? AND skill_key=?
+                        """, channel, session, correction.characterId(), decision.get("skillKey"));
+            }
         } else {
+            if (!matching.isEmpty() && correction.marked().equals(matching.getFirst().get("marked"))) return;
+            boolean supersedesAlias = !matching.isEmpty() && !correction.skillKey().equals(matching.getFirst().get("skillKey"));
             db.update("""
                     INSERT INTO campaign_coc_growth_decisions(channel_id,session_id,character_id,skill_key,skill_label,marked)
                     VALUES (?,?,?,?,?,?) ON CONFLICT (channel_id,session_id,character_id,skill_key)
                     DO UPDATE SET marked=EXCLUDED.marked,decided_at=clock_timestamp()
-                    WHERE campaign_coc_growth_decisions.marked IS DISTINCT FROM EXCLUDED.marked
-                    """, channel, session, correction.characterId(), correction.skillKey(), correction.skillLabel(), correction.marked());
+                    WHERE campaign_coc_growth_decisions.marked IS DISTINCT FROM EXCLUDED.marked OR ?
+                    """, channel, session, correction.characterId(), correction.skillKey(), correction.skillLabel(), correction.marked(), supersedesAlias);
         }
     }
 
@@ -255,7 +265,8 @@ final class CampaignCocGrowth {
         String key = (String) row.get("skillKey");
         String label = (String) row.get("skillLabel");
         if (!"old".equals(row.get("origin")) || key.startsWith("legacy:") || key.contains(":")) {
-            return new Identity(key.startsWith("legacy:") ? CharacterChecks.growthIdentity(key, label) : key, label);
+            return new Identity(key.startsWith("legacy:") ? CharacterChecks.growthIdentity(key, label)
+                    : CharacterChecks.canonicalGrowthIdentity(key), label);
         }
         if (!CharacterChecks.cocSkillNeedsSpecialty(key) && !key.startsWith("custom") && !key.matches("extra[0-9]+")) {
             return new Identity(key, label);

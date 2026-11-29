@@ -168,4 +168,26 @@ class CocCreationRulesTest {
         validate(edited, historical);
         assertThrows(ApiException.class, () -> validate(edited, Map.of()));
     }
+
+    @Test void oldSpecialtyCopiesSpendTheirBudgetOnceAndRetainArchivedRecords() {
+        var historical = Map.of("occupation", "调查员", "occupation_points", "23", "int", "11", "fighting_other", "52",
+                "fighting_other_specialty", "斧頭", "fighting_other_two", "60", "fighting_other_two_specialty", "Axe",
+                "coc_career_choices", "{\"manual\":[\"fighting_other\",\"fighting_other_two\"]}",
+                "coc_skill_parts", "{\"fighting_other\":[24,0],\"fighting_other_two\":[23,0]}",
+                "coc_interest_allocations", "{\"fighting_other\":13,\"fighting_other_two\":22}");
+        var edit = new HashMap<>(historical);
+        assertThrows(ApiException.class, () -> validate(edit, Map.of()));
+        edit.put("notes", "记录线索");
+        validate(edit, historical);
+        edit.put("int", "12");
+        edit.put("fighting_other_two", "61");
+        edit.put("coc_interest_allocations", "{\"fighting_other\":13,\"fighting_other_two\":23}");
+        validate(edit, historical);
+        edit.put("fighting_other", "51");
+        assertThrows(ApiException.class, () -> validate(edit, historical));
+
+        var fixed = new HashMap<>(Map.of("fighting_other_three_specialty", "鬥毆", "fighting_other_three", "35"));
+        assertThrows(ApiException.class, () -> validate(new HashMap<>(fixed), Map.of()));
+        validate(new HashMap<>(fixed), fixed);
+    }
 }

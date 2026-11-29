@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
@@ -191,6 +192,28 @@ class CampaignCocRulesIntegrationTest {
         service.settleMarks(f.channel(), f.host(), fifth, f.character(), fifthCutoff);
         assertFalse(skill(service, f, fifth, f.character(), chemistry).pending());
         assertTrue(skill(service, f, fifth, f.character(), astronomy).pending());
+
+        long oldMessage = message(db, f.channel(), f.player(), "Detective · 科学（Astronomy） · 技能 62 · 常规");
+        db.update("""
+                INSERT INTO campaign_coc_growth_rolls(channel_id,session_id,character_id,skill_key,skill_label,message_id,opposed)
+                VALUES (?,?,?,'science:astronomy','科学（Astronomy）',?,false)
+                """, f.channel(), fourth, f.character(), oldMessage);
+        db.update("""
+                INSERT INTO campaign_coc_growth_decisions(channel_id,session_id,character_id,skill_key,skill_label,marked)
+                VALUES (?,?,?,'science:astronomy','科学（Astronomy）',false)
+                """, f.channel(), fifth, f.character());
+        assertFalse(skill(service, f, fifth, f.character(), astronomy).marked());
+        service.correctMark(f.channel(), f.host(), fifth, f.character(), "science:astronomy", true);
+        assertTrue(skill(service, f, fifth, f.character(), astronomy).marked());
+        service.correctMark(f.channel(), f.host(), fifth, f.character(), astronomy, null);
+        var automaticSkill = skill(service, f, fifth, f.character(), astronomy);
+        assertTrue(automaticSkill.marked());
+        assertFalse(automaticSkill.adjudicated());
+        var legacyAndCurrent = service.skillMarks(f.channel(), f.player()).stream()
+                .filter(mark -> astronomy.equals(mark.get("skillKey"))).findFirst().orElseThrow();
+        var sources = ((List<?>) legacyAndCurrent.get("sources")).stream().map(row -> ((Map<?, ?>) row).get("messageId")).toList();
+        assertEquals(2, sources.size());
+        assertEquals(Set.of(oldMessage, automatic), Set.copyOf(sources));
     }
 
     private static String checkedKey(CharacterChecks.Context context, String id) {

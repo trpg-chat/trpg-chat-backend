@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntUnaryOperator;
@@ -141,6 +142,46 @@ class CharacterChecksTest {
         assertEquals("firearms_rifle_shotgun", CharacterChecks.rollResolved(context, request).check().id());
     }
 
+    @Test void resolvesOnlyOneCheckPerSpecialtyAndRetainsLegacyAliases() throws Exception {
+        var card = json.createObjectNode().put("fighting_other_specialty", "斧頭").put("fighting_other", "88")
+                .put("fighting_other_two_specialty", "Axe").put("fighting_other_two", "45")
+                .put("fighting_other_three_specialty", "劍").put("fighting_other_three", "38")
+                .put("coc_skill_parts", "{\"fighting_other_two\":[30,0]}")
+                .put("science_specialty", "Physics").put("science", "invalid")
+                .put("science_two_specialty", "物理學").put("science_two", "27")
+                .put("art_craft_specialty", "攝影").put("art_craft", "37")
+                .put("art_craft_two_specialty", "Photography").put("art_craft_two", "65")
+                .put("language_other_specialty", "英語").put("language_other", "45")
+                .put("language_other_two_specialty", "English").put("language_other_two", "60")
+                .put("language_own_name", "英语").put("edu", "70")
+                .put("fighting_brawl", "25")
+                .put("firearms_handgun", "45").put("firearms_other_specialty", "Pistol").put("firearms_other", "59");
+        var context = context("COC7", card.toString(), "{}");
+        var checks = CharacterChecks.preview(context).checks();
+        for (String key : List.of("fighting_other", "science", "art_craft", "language_other", "firearms_other")) {
+            assertFalse(checks.stream().anyMatch(item -> item.id().equals(key)));
+        }
+        assertEquals(45, check(context, "fighting_other_two").value());
+        assertEquals(38, check(context, "fighting_other_three").value());
+        assertEquals(27, check(context, "science_two").value());
+        assertEquals(65, check(context, "art_craft_two").value());
+        assertEquals(60, check(context, "language_other_two").value());
+        assertEquals(70, check(context, "language_own").value());
+        assertEquals("coc 45 hard +1", CharacterChecks.rollNamed(context, "其他格斗（斧頭） hard 1").formula());
+        assertEquals("coc 45 regular +0", CharacterChecks.rollNamed(context, "格鬥：斧").formula());
+        assertEquals("science:物理学", CharacterChecks.growthIdentity(context, check(context, "science_two")));
+        assertEquals("coc 59 regular +0", CharacterChecks.rollNamed(context, "其他射击（Pistol）").formula());
+        var handgun = CharacterChecks.rollResolved(context, new CharacterChecks.Request(2, 3, "firearms_other", null, null, null, null, null));
+        assertEquals("firearms_handgun", handgun.check().id());
+        assertEquals("firearms_handgun", handgun.growthIdentity());
+
+        card.put("fighting_other_three_specialty", "Brawling").put("fighting_other_three", "32")
+                .put("coc_skill_parts", "{\"fighting_other_two\":[30,0],\"fighting_other_three\":[32,0]}");
+        context = context("COC7", card.toString(), "{}");
+        assertEquals(32, check(context, "fighting_brawl").value());
+        assertEquals("coc 32 regular +0", CharacterChecks.rollNamed(context, "格斗③（Brawling）").formula());
+    }
+
     @Test void classicDefaultsAreAbsentButSavedInvestmentsAndOlderCommandsWork() throws Exception {
         var classic = context("COC7", "{\"era\":\"煤氣燈 １８９５\",\"computer_use\":\"5\",\"electronics\":\"42.0\"}", "{}");
         assertTrue(CharacterChecks.preview(classic).checks().stream().noneMatch(item -> item.id().equals("computer_use")));
@@ -275,7 +316,8 @@ class CharacterChecksTest {
         var context = context("COC7", card.toString(), "{}");
         String identity = CharacterChecks.growthIdentity(context, check(context, "art_craft"));
         assertTrue(identity.matches("art_craft#sha256:[0-9a-f]{64}"));
-        assertEquals(identity, CharacterChecks.growthIdentity(context, check(context, "art_craft_two")));
+        var duplicate = new CharacterChecks.Request(2, 3, "art_craft_two", null, null, null, null, null);
+        assertEquals(identity, CharacterChecks.rollResolved(context, duplicate).growthIdentity());
         assertNotEquals(identity, CharacterChecks.growthIdentity(context, check(context, "art_craft_three")));
     }
 
