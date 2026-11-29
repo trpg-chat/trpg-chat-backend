@@ -143,6 +143,21 @@ class CocCreationRulesTest {
         validate(existing, duplicate);
         existing.put("dex", "51");
         validate(existing, duplicate);
+        existing.put("firearms_rifle_shotgun", "61");
+        existing.put("coc_interest_allocations", "{\"firearms_rifle_shotgun\":14,\"firearms_other\":10}");
+        validate(existing, duplicate);
+        existing.remove("coc_career_choices");
+        validate(existing, duplicate);
+
+        var changedDuplicate = new HashMap<>(existing);
+        changedDuplicate.put("firearms_other", "59");
+        changedDuplicate.put("coc_interest_allocations", "{\"firearms_rifle_shotgun\":14,\"firearms_other\":9}");
+        assertThrows(ApiException.class, () -> validate(changedDuplicate, duplicate));
+        changedDuplicate.remove("firearms_other_specialty");
+        assertThrows(ApiException.class, () -> validate(changedDuplicate, duplicate));
+        existing.put("firearms_rifle_shotgun", "59");
+        existing.put("coc_interest_allocations", "{\"firearms_rifle_shotgun\":12,\"firearms_other\":10}");
+        assertThrows(ApiException.class, () -> validate(existing, duplicate));
     }
 
     @Test void preservesAnOlderManualSkillTotalBelowRecordedInterest() {
