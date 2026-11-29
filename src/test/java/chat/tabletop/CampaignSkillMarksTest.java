@@ -47,7 +47,7 @@ class CampaignSkillMarksTest {
         assertArrayEquals(new Object[]{3L,9L}, db.lastReadArgs);
         assertEquals(2, marks.size());
         assertEquals(2, ((List<?>) marks.getFirst().get("sources")).size());
-        assertTrue(db.writeSql.stream().allMatch(sql -> sql.startsWith("INSERT INTO campaign_coc_skill_")));
+        assertTrue(db.writeSql.stream().allMatch(sql -> sql.startsWith("INSERT INTO campaign_coc_")));
         assertTrue(events.stream().allMatch(event -> event instanceof Tabletop.Changed));
     }
 
@@ -67,10 +67,9 @@ class CampaignSkillMarksTest {
     }
 
     @Test void legacySkillIdentitySurvivesReorderingAndCustomIdsStayDistinct() {
-        assertEquals(CampaignPlaySessions.growthKey(new CharacterChecks.Check("extra0","  Mechanical   Repair ","cocSkill",40)),
-                CampaignPlaySessions.growthKey(new CharacterChecks.Check("extra8","mechanical repair","cocSkill",60)));
-        assertNotEquals(CampaignPlaySessions.growthKey(new CharacterChecks.Check("customa","科学","cocSkill",40)),
-                CampaignPlaySessions.growthKey(new CharacterChecks.Check("customb","科学","cocSkill",40)));
+        assertEquals(CharacterChecks.growthIdentity("extra0","  Mechanical   Repair "),
+                CharacterChecks.growthIdentity("extra8","mechanical repair"));
+        assertNotEquals(CharacterChecks.growthIdentity("customa","科学"), CharacterChecks.growthIdentity("customb","科学"));
     }
 
     @Test void successfulBonusDiceCreditAndMythosDoNotMarkGrowth() {
@@ -170,6 +169,7 @@ class CampaignSkillMarksTest {
                 var key = List.of(args[0],args[1],args[2],args[3]);
                 return sources.putIfAbsent(key,(long)args[4]) == null ? 1 : 0;
             }
+            if (sql.contains("INSERT INTO campaign_coc_growth_rolls(")) return 1;
             fail(sql); return 0;
         }
         @Override Map<String,Object> one(String sql,Object... args) {
@@ -179,16 +179,18 @@ class CampaignSkillMarksTest {
         }
         @Override List<Map<String,Object>> rows(String sql,Object... args) {
             lastReadArgs=args;
-            assertTrue(sql.contains("WHERE m.channel_id=? AND m.owner_id=?"));
+            assertTrue(sql.contains("WHERE r.owner_id IS NULL OR m.owner_id=r.owner_id"));
             var rows = new ArrayList<Map<String,Object>>();
             for (var mark : marks.values()) {
                 if (!mark.get("channelId").equals(args[0]) || !mark.get("ownerId").equals(args[1])) continue;
+                long ordinal = 0;
                 for (var source : sources.entrySet()) {
                     var key=source.getKey();
                     if (!key.subList(0,3).equals(List.of(mark.get("channelId"),mark.get("characterId"),mark.get("skillKey")))) continue;
                     var row = new LinkedHashMap<>(mark);
                     row.put("name","角色"); row.put("markedAt",Instant.EPOCH); row.put("sessionId",key.get(3));
-                    row.put("messageId",source.getValue()); row.put("sourceMarkedAt",Instant.EPOCH);
+                    row.put("messageId",source.getValue()); row.put("sourceOrdinal",++ordinal);
+                    row.put("origin","old"); row.put("marked",true); row.put("unsettled",true);
                     row.put("startedAt",Instant.EPOCH); row.put("endedAt",null); rows.add(row);
                 }
             }

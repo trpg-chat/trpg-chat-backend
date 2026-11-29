@@ -3,11 +3,16 @@ package chat.tabletop;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 import java.util.regex.Pattern;
 
 /** Resolves linked checks from the latest saved card and session state. */
@@ -15,6 +20,7 @@ final class CharacterChecks {
     record Context(String name, String system, int cardRevision, int stateRevision, JsonNode card, JsonNode state) {}
     record Check(String id, String label, String kind, int value) {
         String commandName() {
+            if ("language_own".equals(id)) return "母语";
             return "percentile".equals(kind) && label.endsWith("检定") ? label.substring(0, label.length() - 2) : label;
         }
 
@@ -26,9 +32,19 @@ final class CharacterChecks {
     }
 
     record Preview(int cardRevision, int stateRevision, List<Check> checks) {}
-    record Resolved(RuleDice dice, Check check, int bonusDice) {}
+    record Resolved(RuleDice dice, Check check, int bonusDice, String growthIdentity, boolean opposed, boolean succeeded) {
+        Resolved(RuleDice dice, Check check, int bonusDice) {
+            this(dice, check, bonusDice, CharacterChecks.growthIdentity(check.id(), check.label()), false,
+                    dice.outcome() != null && dice.outcome().endsWith("检定通过"));
+        }
+    }
     record Request(Integer cardRevision, Integer stateRevision, String checkId, Integer target, String difficulty,
-                   Integer bonusDice, String advantage, Integer adjustment) {}
+                   Integer bonusDice, String advantage, Integer adjustment, String checkContext, String sanityLoss, Boolean opposed) {
+        Request(Integer cardRevision, Integer stateRevision, String checkId, Integer target, String difficulty,
+                Integer bonusDice, String advantage, Integer adjustment) {
+            this(cardRevision, stateRevision, checkId, target, difficulty, bonusDice, advantage, adjustment, null, null, null);
+        }
+    }
     private record Ability(String key, String label) {}
     private record Skill(String key, String label, Ability ability) {}
     private record CocSkill(String key, String label, Integer base, boolean specialty) {
@@ -37,6 +53,8 @@ final class CharacterChecks {
 
     private static final Pattern EXTRA_SKILL = Pattern.compile("(.{1,80}?)(?<![0-9])([0-9]{1,3})\\s*[%％]");
     private static final String RIFLE_LABEL = "射击：步枪 / 霰弹枪";
+    private static final List<String> COC_DIFFICULTIES = List.of("regular", "hard", "extreme");
+    private static final List<String> DND_MODES = List.of("normal", "adv", "dis");
 
     private static final Ability STR = new Ability("strength", "力量");
     private static final Ability DEX = new Ability("dexterity", "敏捷");
@@ -121,6 +139,39 @@ final class CharacterChecks {
 
     static String cocSpecialtyField(String key) { return "language_own".equals(key) ? "language_own_name" : key + "_specialty"; }
 
+    static String growthIdentity(Context context, Check check) {
+        String id = check.id();
+        if (cocSkillNeedsSpecialty(id)) {
+            String specialty = context.card().path(cocSpecialtyField(id)).asText();
+            return specialty.isBlank() ? id : specialtyIdentity(id, specialty);
+        }
+        return growthIdentity(id, check.label());
+    }
+
+    static String growthIdentity(String id, String label) {
+        if (id.matches("extra[0-9]+") || id.startsWith("legacy:")) return "legacy:" + CocSkillRules.normalize(label);
+        if (id.startsWith("custom") && !id.contains(":")) return id + ":" + CocSkillRules.normalize(label);
+        if (cocSkillNeedsSpecialty(id)) {
+            int start = label.indexOf('（');
+            if (start >= 0 && label.endsWith("）")) return specialtyIdentity(id, label.substring(start + 1, label.length() - 1));
+        }
+        return id;
+    }
+
+    private static String specialtyIdentity(String id, String specialty) {
+        if (CocSkillRules.isRifle(id, specialty)) return CocSkillRules.RIFLE;
+        String group = "language_own".equals(id) ? "language_other" : id.replaceFirst("_(?:two|three)$", "");
+        String name = CocSkillRules.normalize(CocSkillRules.specialtyName(id, specialty));
+        if (name.length() <= 160) return group + ":" + name;
+        // Imported names can exceed the maximum indexed text length in PostgreSQL.
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(name.getBytes(StandardCharsets.UTF_8));
+            return group + "#sha256:" + HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+    }
+
     static String cocSkillLabel(String key) {
         return switch (key) {
             case "dodge" -> "闪避";
@@ -152,7 +203,10 @@ final class CharacterChecks {
         JsonNode parts = CocSkillRules.metadata(value.apply(CocSkillRules.PARTS));
         JsonNode interest = CocSkillRules.metadata(value.apply(CocCustomSkills.INTEREST_ALLOCATIONS));
         for (String key : List.of("dodge", "language_own")) {
-            add(checks, key, cocSkillLabel(key), "cocSkill", skillScore(card, key, cocSkillBase(key, value),
+            String label = cocSkillLabel(key);
+            String specialty = "language_own".equals(key) ? value.apply(cocSpecialtyField(key)).strip() : "";
+            if (!specialty.isEmpty()) label += "（" + singleLine(specialty, 60) + "）";
+            add(checks, key, label, "cocSkill", skillScore(card, key, cocSkillBase(key, value),
                     CocSkillRules.recording(key, bases, parts, interest)));
         }
         String rifle = CocSkillRules.rifleSource(value, bases, parts, interest);
@@ -171,7 +225,9 @@ final class CharacterChecks {
                     && !CocSkillRules.historicalModernSkill(key, cocCardNumber(value.apply(key), 0, 999), recorded)) continue;
             String label = skill.specialty() ? skill.label() + "（" + singleLine(specialty, 60) + "）" : skill.label();
             var base = CocSkillRules.specialtyBase(key, specialty);
-            add(checks, key, label, "cocSkill", skillScore(card, key, base == null ? skill.base() : base, recorded));
+            Integer currentCredit = "credit_rating".equals(key) ? number(state, "credit_rating_current", 0, 99) : null;
+            add(checks, key, label, "cocSkill", currentCredit == null
+                    ? skillScore(card, key, base == null ? skill.base() : base, recorded) : currentCredit);
         }
         var extra = card.path("additional_skills").asText().lines().toList();
         for (int line = 0; line < extra.size(); line++) {
@@ -227,6 +283,10 @@ final class CharacterChecks {
     }
 
     static Resolved rollResolved(Context context, Request request) {
+        return rollResolved(context, request, BuiltinRolls::rollDie);
+    }
+
+    static Resolved rollResolved(Context context, Request request, IntUnaryOperator roller) {
         if (request == null || request.checkId() == null) throw ApiException.invalid("请选择角色检定");
         var preview = preview(context);
         if (!Integer.valueOf(preview.cardRevision()).equals(request.cardRevision())
@@ -238,7 +298,7 @@ final class CharacterChecks {
         String checkId = id;
         var check = preview.checks().stream().filter(item -> item.id().equals(checkId)).findFirst()
                 .orElseThrow(() -> ApiException.invalid("该角色当前无法使用此检定"));
-        return resolve(context, check, request);
+        return resolve(context, check, request, roller);
     }
 
     static RuleDice rollNamed(Context context, String expression) {
@@ -246,6 +306,10 @@ final class CharacterChecks {
     }
 
     static Resolved rollNamedResolved(Context context, String expression) {
+        return rollNamedResolved(context, expression, BuiltinRolls::rollDie);
+    }
+
+    static Resolved rollNamedResolved(Context context, String expression, IntUnaryOperator roller) {
         Check matched = null;
         int length = 0;
         boolean ambiguous = false;
@@ -265,7 +329,7 @@ final class CharacterChecks {
         if (matched == null) throw ApiException.invalid("未找到该角色的检定，请在团务中查看可用名称");
         if (ambiguous) throw ApiException.invalid("有多项检定使用这个名称，请在角色卡上区分名称后重试");
         String options = expression.substring(length).strip().toLowerCase(Locale.ROOT);
-        return resolve(context, matched, namedRequest(matched, options));
+        return resolve(context, matched, namedRequest(matched, options), roller);
     }
 
     private static List<String> checkNames(Context context, Check check) {
@@ -300,19 +364,29 @@ final class CharacterChecks {
         String[] args = options.isEmpty() ? new String[0] : options.split("(?U)\\s+");
         try {
             if ("percentile".equals(check.kind())) {
-                if (args.length != 0) throw namedFormat();
-                return new Request(null, null, check.id(), null, null, null, null, null);
+                String context = null;
+                String sanityLoss = null;
+                if ("san_current".equals(check.id())) {
+                    if (options.equals("key-connection")) context = "keyConnection";
+                    else if (!options.isEmpty()) sanityLoss = options;
+                } else if (options.equals("armor")) context = "armor";
+                else if (!options.isEmpty()) throw namedFormat();
+                return new Request(null, null, check.id(), null, null, null, null, null, context, sanityLoss, null);
             }
             if (check.kind().startsWith("coc")) {
-                if (args.length > 2) throw namedFormat();
-                String difficulty = args.length == 0 ? null : args[0];
-                Integer bonus = args.length < 2 ? null : Integer.valueOf(args[1]);
-                return new Request(null, null, check.id(), null, difficulty, bonus, null, null);
+                int count = args.length;
+                boolean opposed = count > 0 && List.of("opposed", "对抗").contains(args[count - 1]);
+                if (opposed) count--;
+                int index = 0;
+                String difficulty = count > 0 && COC_DIFFICULTIES.contains(args[0]) ? args[index++] : null;
+                Integer bonus = index < count ? Integer.valueOf(args[index++]) : null;
+                if (index != count) throw namedFormat();
+                return new Request(null, null, check.id(), null, difficulty, bonus, null, null, null, null, opposed);
             }
             if (args.length > 3) throw namedFormat();
             int index = 0;
             Integer target = null;
-            if (args.length > 0 && !List.of("normal", "adv", "dis").contains(args[0])) {
+            if (args.length > 0 && !DND_MODES.contains(args[0])) {
                 if (!"-".equals(args[index])) target = Integer.valueOf(args[index]);
                 index++;
             }
@@ -326,26 +400,50 @@ final class CharacterChecks {
     }
 
     private static ApiException namedFormat() {
-        return ApiException.invalid("角色检定格式如 /roll 幸运、/roll 侦查 hard 1 或 /roll 察觉 15 adv");
+        return ApiException.invalid("角色检定格式如 /roll 幸运 armor、/roll 理智 0/1d6、/roll 侦查 hard 1 或 /roll 察觉 15 adv");
     }
 
-    private static Resolved resolve(Context context, Check check, Request request) {
-        int bonusDice = check.kind().startsWith("coc") ? bounded(request.bonusDice(), -2, 2) : 0;
+    private static Resolved resolve(Context context, Check check, Request request, IntUnaryOperator roller) {
+        int bonusDice = bounded(request.bonusDice(), -2, 2);
+        boolean opposed = Boolean.TRUE.equals(request.opposed());
+        boolean succeeded = false;
         RuleDice dice = switch (check.kind()) {
-            case "percentile" -> BuiltinRolls.percentile(check.value());
+            case "percentile" -> {
+                // The original linked-check form sent regular and 0 even when it hid these inputs.
+                boolean defaultDifficulty = request.difficulty() == null || "regular".equals(request.difficulty());
+                if (request.target() != null || request.advantage() != null || request.adjustment() != null
+                        || !defaultDifficulty || bonusDice != 0 || opposed) throw incompatibleOptions();
+                boolean sanity = "san_current".equals(check.id());
+                String checkContext = request.checkContext();
+                String expected = sanity ? "keyConnection" : "armor";
+                if (checkContext != null && !expected.equals(checkContext)) throw incompatibleOptions();
+                boolean special = checkContext != null;
+                if ((!sanity || special) && request.sanityLoss() != null) throw incompatibleOptions();
+                if (special) bonusDice = 1;
+                yield sanity ? BuiltinRolls.sanity(check.value(), cocSanityMaximum(context.card().path("cthulhu_mythos").asText()),
+                        special, request.sanityLoss(), roller)
+                        : BuiltinRolls.luck(check.value(), special, roller);
+            }
             case "cocAbility", "cocSkill" -> {
-                String difficulty = choice(request.difficulty(), "regular", List.of("regular", "hard", "extreme"));
-                yield BuiltinRolls.parse("coc " + check.value() + " " + difficulty + " " + bonusDice);
+                if (request.target() != null || request.advantage() != null || request.adjustment() != null
+                        || request.checkContext() != null || request.sanityLoss() != null) throw incompatibleOptions();
+                String difficulty = choice(request.difficulty(), "regular", COC_DIFFICULTIES);
+                if (opposed && !"regular".equals(difficulty)) throw ApiException.invalid("对抗检定直接比较双方的成功等级，请省略难度");
+                var coc = BuiltinRolls.coc(check.value(), difficulty, bonusDice, opposed, roller);
+                succeeded = coc.succeeded();
+                yield coc.dice();
             }
             default -> {
+                if (request.difficulty() != null || bonusDice != 0 || opposed || request.checkContext() != null
+                        || request.sanityLoss() != null) throw incompatibleOptions();
                 String kind = switch (check.kind()) {
                     case "ability", "skill" -> "check";
                     default -> check.kind();
                 };
                 int adjustment = bounded(request.adjustment(), -1000, 1000);
-                String mode = choice(request.advantage(), "normal", List.of("normal", "adv", "dis"));
+                String mode = choice(request.advantage(), "normal", DND_MODES);
                 String target = request.target() == null ? "-" : String.valueOf(bounded(request.target(), 0, 1_000_000));
-                yield BuiltinRolls.parse("dnd " + kind + " " + target + " " + (check.value() + adjustment) + " " + mode);
+                yield BuiltinRolls.parse("dnd " + kind + " " + target + " " + (check.value() + adjustment) + " " + mode, roller);
             }
         };
         String detail = switch (check.kind()) {
@@ -353,7 +451,12 @@ final class CharacterChecks {
             default -> " · " + dice.checkName();
         };
         return new Resolved(new RuleDice(dice.formula(), dice.rolls(), dice.total(), dice.ruleName(),
-                singleLine(context.name(), 80) + " · " + check.label() + detail, dice.outcome()), check, bonusDice);
+                singleLine(context.name(), 80) + " · " + check.label() + detail, dice.outcome()), check, bonusDice,
+                "cocSkill".equals(check.kind()) ? growthIdentity(context, check) : null, opposed, succeeded);
+    }
+
+    private static ApiException incompatibleOptions() {
+        return ApiException.invalid("该角色检定不适用所选参数");
     }
 
     private static Integer skillScore(JsonNode card, String key, Integer base, CocSkillRules.Recording recording) {
@@ -370,8 +473,8 @@ final class CharacterChecks {
     }
 
     static int cocSanityMaximum(String mythos) {
-        Integer score = cocCardNumber(mythos, 0, 99);
-        return 99 - (score == null ? 0 : score);
+        Integer score = cocCardNumber(mythos, 0, 999);
+        return Math.max(0, 99 - (score == null ? 0 : score));
     }
 
     static Integer cocCardNumber(String raw, int min, int max) {

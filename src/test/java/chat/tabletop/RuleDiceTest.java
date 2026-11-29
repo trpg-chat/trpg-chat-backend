@@ -26,9 +26,17 @@ class RuleDiceTest {
     }
 
     @Test
-    void cocFumbleBoundaryAndDifficultyAreIndependent() {
-        assertTrue(builtin("coc 49 hard", 6, 9).outcome().startsWith("大失败"));
-        assertTrue(builtin("coc 50 hard", 6, 9).outcome().startsWith("失败"));
+    void cocFumbleUsesTheActualSuccessThresholdForEachDifficulty() {
+        assertEquals("大失败 · 常规检定未通过", builtin("coc 49", 6, 9).outcome());
+        assertEquals("失败 · 常规检定未通过", builtin("coc 50", 6, 9).outcome());
+        assertEquals("大失败 · 困难检定未通过", builtin("coc 65 hard", 7, 9).outcome());
+        assertEquals("大失败 · 极难检定未通过", builtin("coc 150 extreme", 7, 9).outcome());
+        assertEquals("常规成功 · 困难检定未通过", builtin("coc 100 hard", 6, 9).outcome());
+        assertEquals("困难成功 · 极难检定未通过", builtin("coc 250 extreme", 6, 9).outcome());
+        assertEquals("大失败 · 极难检定未通过", builtin("coc 999 extreme", 10, 10).outcome());
+        assertEquals("失败 · 困难检定未通过", builtin("coc 65 hard -1", 5, 1, 9).outcome());
+        assertEquals("大失败 · 困难检定未通过", builtin("coc 65 hard -1", 7, 2, 9).outcome());
+        assertEquals("困难成功 · 困难检定通过", builtin("coc 65 hard +1", 7, 2, 9).outcome());
         assertEquals("常规成功 · 极难检定未通过", builtin("coc 65 extreme", 1, 4).outcome());
     }
 

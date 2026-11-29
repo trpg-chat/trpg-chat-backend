@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 import org.junit.jupiter.api.Test;
 
 class CharacterChecksTest {
@@ -23,8 +25,8 @@ class CharacterChecksTest {
         assertEquals(80, check(context, "language_own").value());
         assertEquals(66, check(context, "spot_hidden").value());
         assertEquals(45, check(context, "extra1").value());
-        var result = CharacterChecks.roll(context,
-                new CharacterChecks.Request(2, 3, "san_current", null, null, null, null, null));
+        var result = CharacterChecks.rollResolved(context,
+                new CharacterChecks.Request(2, 3, "san_current", null, null, null, null, null), faces(4, 5)).dice();
         assertEquals("失败 · 目标 0", result.outcome());
         assertEquals("测试角色 · 理智检定", result.checkName());
     }
@@ -159,6 +161,122 @@ class CharacterChecksTest {
         assertEquals(100, check(context, "str").value());
         assertEquals(26, check(context, "dodge").value());
         assertEquals("d100 ≤ 79", CharacterChecks.rollNamed(context, "理智").formula());
+        var retired = context("COC7", "{\"cthulhu_mythos\":\"100\"}", "{\"san_current\":\"90\"}");
+        assertEquals("d100 ≤ 0", CharacterChecks.rollNamed(retired, "理智").formula());
+    }
+
+    @Test void namedSanityRollSelectsTheCorrectLossAndMaximizesFumbles() throws Exception {
+        var context = context("COC7", "{}", "{\"san_current\":\"45\"}");
+        assertEquals("成功 · 目标 45 · 建议扣除 2 点理智（1d6）", CharacterChecks.rollNamedResolved(context,
+                "理智 1D6 / 2d4 + 1", faces(2, 1, 2)).dice().outcome());
+        assertEquals("失败 · 目标 45 · 建议扣除 6 点理智（2d4+1）", CharacterChecks.rollNamedResolved(context,
+                "理智 1D6 / 2d4 + 1", faces(4, 7, 2, 3)).dice().outcome());
+        assertEquals("大失败 · 目标 45 · 建议扣除 9 点理智（2d4+1 取最大值）", CharacterChecks.rollNamedResolved(context,
+                "理智 1D6 / 2d4 + 1", faces(7, 9)).dice().outcome());
+        assertEquals("大失败 · 目标 45 · 取本次失败理智损失的最大值", CharacterChecks.rollNamedResolved(context,
+                "理智", faces(10, 10)).dice().outcome());
+        assertEquals("大成功 · 目标 45", CharacterChecks.rollNamedResolved(context, "理智", faces(1, 10)).dice().outcome());
+
+        var highSanity = context("COC7", "{}", "{\"san_current\":\"50\"}");
+        assertEquals("失败 · 目标 50 · 建议扣除 3 点理智（1d6）", CharacterChecks.rollNamedResolved(highSanity,
+                "理智 0/1d6", faces(7, 9, 3)).dice().outcome());
+    }
+
+    @Test void specialPercentileContextsUseExactlyOneBonusDie() throws Exception {
+        var context = context("COC7", "{}", "{\"san_current\":\"45\",\"luck_current\":\"50\"}");
+        var selfHelp = CharacterChecks.rollNamedResolved(context, "理智 key-connection", faces(5, 9, 4, 3));
+        assertEquals(1, selfHelp.bonusDice());
+        assertEquals("95,45", selfHelp.dice().rolls());
+        assertEquals("成功 · 目标 45 · 建议恢复 3 点理智（1d6），并结束不定性疯狂", selfHelp.dice().outcome());
+        var failedSelfHelp = CharacterChecks.rollNamedResolved(context, "理智 key-connection", faces(5, 9, 5));
+        assertEquals("失败 · 目标 45 · 建议扣除 1 点理智，修订并失去关键背景", failedSelfHelp.dice().outcome());
+        var capped = context("COC7", "{\"cthulhu_mythos\":\"20\"}", "{\"san_current\":\"78\"}");
+        assertEquals("成功 · 目标 78 · 建议恢复 1 点理智（1d6 掷出 3，受理智上限限制），并结束不定性疯狂",
+                CharacterChecks.rollNamedResolved(capped, "理智 key-connection", faces(5, 9, 4, 3)).dice().outcome());
+        var armorRequest = json.readValue("""
+                {"cardRevision":2,"stateRevision":3,"checkId":"luck_current","checkContext":"armor"}
+                """, CharacterChecks.Request.class);
+        var armor = CharacterChecks.rollResolved(context, armorRequest, faces(5, 9, 4));
+        assertEquals(1, armor.bonusDice());
+        assertEquals("95,45", armor.dice().rolls());
+        assertEquals("成功 · 目标 50 · 护甲挡中，按护甲值减伤", armor.dice().outcome());
+        assertEquals("失败 · 目标 50 · 命中未受护甲保护的位置", CharacterChecks.rollNamedResolved(context,
+                "幸运 armor", faces(5, 9, 5)).dice().outcome());
+        assertEquals("失败 · 目标 50", CharacterChecks.rollNamedResolved(context, "幸运", faces(5, 9)).dice().outcome());
+    }
+
+    @Test void rejectsIncompatibleCheckOptionsBeforeRolling() throws Exception {
+        var coc = context("COC7", "{}", "{\"san_current\":\"45\",\"luck_current\":\"50\"}");
+        var dnd = context("DND2024", "{}", "{}");
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(coc,
+                new CharacterChecks.Request(2, 3, "san_current", null, "hard", null, null, null), faces()));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(coc,
+                new CharacterChecks.Request(2, 3, "san_current", null, null, -1, null, null), faces()));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(coc,
+                new CharacterChecks.Request(2, 3, "luck_current", null, null, null, null, null, "keyConnection", null, null), faces()));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(coc,
+                new CharacterChecks.Request(2, 3, "san_current", null, null, null, null, null, "keyConnection", "0/1d6", null), faces()));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(coc,
+                new CharacterChecks.Request(2, 3, "spot_hidden", 65, null, null, null, null), faces()));
+        assertThrows(ApiException.class, () -> CharacterChecks.rollResolved(dnd,
+                new CharacterChecks.Request(2, 3, "initiative", null, null, -1, null, null), faces()));
+        for (String invalid : new String[]{"理智 0/101d6", "理智 0/1d10001", "理智 0/2d8/2", "理智 1d6/", "理智 -1/1d6", "幸运 +1"}) {
+            assertThrows(ApiException.class, () -> CharacterChecks.rollNamedResolved(coc, invalid, faces()), invalid);
+        }
+    }
+
+    @Test void acceptsNeutralPercentileParametersSentByTheOriginalLinkedCheckForm() throws Exception {
+        var context = context("COC7", "{}", "{\"san_current\":\"45\",\"luck_current\":\"50\"}");
+        var request = json.readValue("""
+                {"cardRevision":2,"stateRevision":3,"checkId":"san_current","difficulty":"regular","bonusDice":0}
+                """, CharacterChecks.Request.class);
+        var result = CharacterChecks.rollResolved(context, request, faces(5, 4));
+        assertEquals("d100 ≤ 45", result.dice().formula());
+        assertEquals("成功 · 目标 45", result.dice().outcome());
+        assertEquals(0, result.bonusDice());
+    }
+
+    @Test void opposedChecksKeepTheirLevelAndDoNotTreatDeclaredDifficultyAsAContest() throws Exception {
+        var context = context("COC7", "{\"spot_hidden\":\"65\"}", "{}");
+        var result = CharacterChecks.rollNamedResolved(context, "侦查 +1 对抗", faces(7, 9, 2));
+        assertTrue(result.opposed());
+        assertTrue(result.succeeded());
+        assertEquals(1, result.bonusDice());
+        assertEquals("coc 65 regular +1 · 对抗", result.dice().formula());
+        assertEquals("困难成功 · 对抗待裁定", result.dice().outcome());
+        assertFalse(CharacterChecks.rollNamedResolved(context, "侦查", faces(7, 2)).opposed());
+        assertFalse(CharacterChecks.rollNamedResolved(context, "侦查 hard", faces(7, 9)).succeeded());
+        assertThrows(ApiException.class, () -> CharacterChecks.rollNamedResolved(context, "侦查 hard opposed", faces()));
+    }
+
+    @Test void keepsGrowthIdentityAcrossSpecialtySlotsAndUsesTheCurrentCreditRating() throws Exception {
+        var before = context("COC7", """
+                {"science_specialty":"Mathematics","edu":"60","language_own_name":"英语","credit_rating":"26"}
+                """, "{}");
+        var after = context("COC7", """
+                {"science_specialty":"物理学","science_two_specialty":"數學","language_other_three_specialty":"英语","credit_rating":"26"}
+                """, "{\"credit_rating_current\":\"0\"}");
+        assertEquals("science:数学", CharacterChecks.growthIdentity(before, check(before, "science")));
+        assertEquals("science:数学", CharacterChecks.growthIdentity(after, check(after, "science_two")));
+        assertEquals("science:数学", CharacterChecks.growthIdentity("science_three", "科学③（Mathematics）"));
+        assertEquals("science:物理学", CharacterChecks.growthIdentity(after, check(after, "science")));
+        assertEquals("language_other:英语", CharacterChecks.rollNamedResolved(before, "母语", faces(2, 1)).growthIdentity());
+        assertEquals("language_other:英语", CharacterChecks.growthIdentity(after, check(after, "language_other_three")));
+        assertEquals("/roll 母语", check(before, "language_own").command());
+        assertEquals(26, check(before, "credit_rating").value());
+        assertEquals(0, check(after, "credit_rating").value());
+        assertEquals("coc 0 regular +0", CharacterChecks.rollNamedResolved(after, "信用评级", faces(2, 1)).dice().formula());
+    }
+
+    @Test void boundsImportedSpecialtyIdentityWithoutCollidingOnTruncatedLabels() throws Exception {
+        String prefix = "技".repeat(1000);
+        var card = json.createObjectNode().put("art_craft_specialty", prefix + "一")
+                .put("art_craft_two_specialty", prefix + "一").put("art_craft_three_specialty", prefix + "二");
+        var context = context("COC7", card.toString(), "{}");
+        String identity = CharacterChecks.growthIdentity(context, check(context, "art_craft"));
+        assertTrue(identity.matches("art_craft#sha256:[0-9a-f]{64}"));
+        assertEquals(identity, CharacterChecks.growthIdentity(context, check(context, "art_craft_two")));
+        assertNotEquals(identity, CharacterChecks.growthIdentity(context, check(context, "art_craft_three")));
     }
 
     private CharacterChecks.Context context(String system, String data, String values) throws Exception {
@@ -169,5 +287,14 @@ class CharacterChecksTest {
 
     private static CharacterChecks.Check check(CharacterChecks.Context context, String id) {
         return CharacterChecks.preview(context).checks().stream().filter(item -> item.id().equals(id)).findFirst().orElseThrow();
+    }
+
+    private static IntUnaryOperator faces(int... values) {
+        var index = new AtomicInteger();
+        return sides -> {
+            int face = values[index.getAndIncrement()];
+            assertTrue(face > 0 && face <= sides);
+            return face;
+        };
     }
 }

@@ -13,13 +13,22 @@ final class BuiltinRolls {
     private static final Pattern INTEGER = Pattern.compile("[+-]?[0-9]{1,7}");
     private static final Pattern DAMAGE_TERM = Pattern.compile(
             "\\G\\s*([+-])\\s*(?:([0-9]{0,3})d([0-9]{1,5})|([0-9]{1,7}))\\s*");
+    private static final Pattern SANITY_LOSS_DICE = Pattern.compile(
+            "(?:[0-9]{0,3}d[0-9]{1,5}|[0-9]{1,7})(?:\\+(?:[0-9]{0,3}d[0-9]{1,5}|[0-9]{1,7}))*");
 
     private record DamageDice(int count, int sides) {}
+    private record PercentileRoll(int value, String candidates) {}
+    record CocRoll(RuleDice dice, boolean succeeded) {}
+    private record LossAmount(String formula, int maximum) {
+        int roll(IntUnaryOperator roller) {
+            return formula.contains("d") ? DiceExpression.roll(formula, 0, roller).total() : maximum;
+        }
+    }
 
     private BuiltinRolls() {}
 
     static RuleDice parse(String expression) {
-        return parse(expression, sides -> RANDOM.nextInt(sides) + 1);
+        return parse(expression, BuiltinRolls::rollDie);
     }
 
     /** The injected roller receives the die size and returns a face in 1..size. */
@@ -36,10 +45,74 @@ final class BuiltinRolls {
         };
     }
 
-    static RuleDice percentile(int target) {
-        int result = RANDOM.nextInt(100) + 1;
-        return new RuleDice("d100 ≤ " + target, String.valueOf(result), result, "克苏鲁的呼唤 7版",
-                "百分骰", (result <= target ? "成功" : "失败") + " · 目标 " + target);
+    static int rollDie(int sides) {
+        return RANDOM.nextInt(sides) + 1;
+    }
+
+    static RuleDice luck(int target, boolean armor, IntUnaryOperator roller) {
+        var roll = percentileRoll(armor ? 1 : 0, roller);
+        boolean success = roll.value() <= target;
+        String outcome = (success ? "成功" : "失败") + " · 目标 " + target;
+        if (armor) outcome += success ? " · 护甲挡中，按护甲值减伤" : " · 命中未受护甲保护的位置";
+        return percentileResult(target, roll, armor ? " · 护甲奖励骰" : "", outcome);
+    }
+
+    static RuleDice sanity(int target, int maximum, boolean keyConnection, String loss, IntUnaryOperator roller) {
+        LossAmount successLoss = null;
+        LossAmount failureLoss = null;
+        if (loss != null) {
+            String[] amounts = loss.split("/", -1);
+            if (amounts.length != 2) throw invalidSanityLoss();
+            successLoss = sanityLossAmount(amounts[0]);
+            failureLoss = sanityLossAmount(amounts[1]);
+        }
+        var roll = percentileRoll(keyConnection ? 1 : 0, roller);
+        boolean success = roll.value() <= target;
+        boolean fumble = isFumble(roll.value(), target);
+        String label = fumble ? "大失败" : success ? (roll.value() == 1 ? "大成功" : "成功") : "失败";
+        String outcome = label + " · 目标 " + target;
+        if (keyConnection) {
+            if (success) {
+                int rolledRecovery = roller.applyAsInt(6);
+                int recovery = Math.min(rolledRecovery, maximum - target);
+                String recoveryRoll = recovery == rolledRecovery ? "1d6" : "1d6 掷出 " + rolledRecovery + "，受理智上限限制";
+                outcome += " · 建议恢复 " + recovery + " 点理智（" + recoveryRoll + "），并结束不定性疯狂";
+            } else {
+                outcome += " · 建议扣除 1 点理智，修订并失去关键背景";
+            }
+        } else if (successLoss != null) {
+            LossAmount amount = success ? successLoss : failureLoss;
+            int points = fumble ? amount.maximum() : amount.roll(roller);
+            outcome += " · 建议扣除 " + points + " 点理智（" + amount.formula() + (fumble ? " 取最大值）" : "）");
+        } else if (fumble) {
+            outcome += " · 取本次失败理智损失的最大值";
+        }
+        String detail = keyConnection ? " · 关键背景自助奖励骰"
+                : successLoss != null ? " · 理智损失 " + successLoss.formula() + "/" + failureLoss.formula() : "";
+        return percentileResult(target, roll, detail, outcome);
+    }
+
+    private static LossAmount sanityLossAmount(String raw) {
+        String formula = raw.strip().toLowerCase(Locale.ROOT);
+        if (formula.length() > 180) throw invalidSanityLoss();
+        if (INTEGER.matcher(formula).matches()) {
+            int amount = Integer.parseInt(formula);
+            if (amount < 0 || amount > 1_000_000) throw invalidSanityLoss();
+            return new LossAmount(String.valueOf(amount), amount);
+        }
+        // CoC loss entries are fixed amounts or sums of dice and nonnegative modifiers.
+        // This restricted notation makes rolling each die at its highest face exact.
+        formula = formula.replaceAll("\\s*\\+\\s*", "+");
+        if (!SANITY_LOSS_DICE.matcher(formula).matches() || !formula.contains("d")) throw invalidSanityLoss();
+        return new LossAmount(formula, DiceExpression.roll(formula, 0, IntUnaryOperator.identity()).total());
+    }
+
+    private static ApiException invalidSanityLoss() {
+        return ApiException.invalid("理智损失使用成功/失败格式，两侧填写非负整数或相加的骰式，例如 0/1d6 或 1/1d4+1");
+    }
+
+    private static RuleDice percentileResult(int target, PercentileRoll roll, String detail, String outcome) {
+        return new RuleDice("d100 ≤ " + target + detail, roll.candidates(), roll.value(), "克苏鲁的呼唤 7版", "百分骰", outcome);
     }
 
     private static RuleDice coc(String[] parts, IntUnaryOperator roller) {
@@ -56,6 +129,34 @@ final class BuiltinRolls {
                 bonus = number(parts[2], -2, 2);
             }
         }
+        return coc(skill, difficulty, bonus, false, roller).dice();
+    }
+
+    static CocRoll coc(int skill, String difficulty, int bonus, boolean opposed, IntUnaryOperator roller) {
+        int target = switch (difficulty) { case "hard" -> skill / 2; case "extreme" -> skill / 5; default -> skill; };
+        var roll = percentileRoll(bonus, roller);
+        int selected = roll.value();
+        boolean fumble = isFumble(selected, target);
+        String label;
+        if (selected == 1) label = "大成功";
+        else if (fumble) label = "大失败";
+        else if (selected <= skill / 5) label = "极难成功";
+        else if (selected <= skill / 2) label = "困难成功";
+        else if (selected <= skill) label = "常规成功";
+        else label = "失败";
+        String requirement = switch (difficulty) { case "hard" -> "困难"; case "extreme" -> "极难"; default -> "常规"; };
+        boolean passed = selected == 1 || selected <= target && !fumble;
+        String outcome = label + (opposed ? " · 对抗待裁定" : " · " + requirement + "检定" + (passed ? "通过" : "未通过"));
+        String formula = "coc " + skill + " " + difficulty + " " + signed(bonus) + (opposed ? " · 对抗" : "");
+        String checkName = "技能 " + skill + (opposed ? "" : " · " + requirement);
+        return new CocRoll(new RuleDice(formula, roll.candidates(), selected, "克苏鲁的呼唤 7版", checkName, outcome), passed);
+    }
+
+    private static boolean isFumble(int selected, int target) {
+        return selected == 100 || target < 50 && selected >= 96;
+    }
+
+    private static PercentileRoll percentileRoll(int bonus, IntUnaryOperator roller) {
         // One units die is shared by all independent tens dice. Face 10 denotes digit 0.
         int units = roller.applyAsInt(10) % 10;
         var candidates = new ArrayList<String>();
@@ -66,19 +167,7 @@ final class BuiltinRolls {
             candidates.add(String.valueOf(value));
             selected = bonus < 0 ? Math.max(selected, value) : Math.min(selected, value);
         }
-        int level;
-        String label;
-        if (selected == 1) { level = 4; label = "大成功"; }
-        else if (selected == 100 || skill < 50 && selected >= 96) { level = -1; label = "大失败"; }
-        else if (selected <= skill / 5) { level = 3; label = "极难成功"; }
-        else if (selected <= skill / 2) { level = 2; label = "困难成功"; }
-        else if (selected <= skill) { level = 1; label = "常规成功"; }
-        else { level = 0; label = "失败"; }
-        int required = switch (difficulty) { case "hard" -> 2; case "extreme" -> 3; default -> 1; };
-        String requirement = switch (difficulty) { case "hard" -> "困难"; case "extreme" -> "极难"; default -> "常规"; };
-        String outcome = label + " · " + requirement + "检定" + (level >= required ? "通过" : "未通过");
-        return new RuleDice("coc " + skill + " " + difficulty + " " + signed(bonus),
-                String.join(",", candidates), selected, "克苏鲁的呼唤 7版", "技能 " + skill + " · " + requirement, outcome);
+        return new PercentileRoll(selected, String.join(",", candidates));
     }
 
     private static RuleDice dnd(String[] parts, IntUnaryOperator roller) {
