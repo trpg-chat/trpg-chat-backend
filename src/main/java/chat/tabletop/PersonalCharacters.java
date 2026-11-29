@@ -25,7 +25,11 @@ class PersonalCharacters {
             fields::text AS fields,field_values::text AS "values",rule_name,legacy_play_state::text AS legacy_play_state
             """;
 
-    record SheetInput(String name, String system, Integer revision, JsonNode data, List<String> values) {}
+    record SheetInput(String name, String system, Integer revision, JsonNode data, List<String> values, Boolean standardCreation) {
+        SheetInput(String name, String system, Integer revision, JsonNode data, List<String> values) {
+            this(name, system, revision, data, values, null);
+        }
+    }
     record ShareInput(Boolean enabled) {}
     record ShareStatus(String token) {}
     record ShareLookup(UUID token) {}
@@ -52,7 +56,7 @@ class PersonalCharacters {
             throw ApiException.invalid("请选择 COC7 或 DND2024 人物卡");
         }
         rejectValues(input.values());
-        String data = encodeSheet(input.system(), input.data());
+        String data = encodeSheet(input, null);
         return decode(db.one("""
                 INSERT INTO character_sheets(owner_id,name,system_key,sheet_data,rule_name,fields,field_values)
                 VALUES (?,?,?,?::jsonb,'','[]'::jsonb,'[]'::jsonb) RETURNING
@@ -72,7 +76,7 @@ class PersonalCharacters {
         if ("CUSTOM".equals(system)) throw ApiException.invalid("历史自定义人物卡仅供查看");
         rejectValues(input.values());
         if (input.data() == null) throw ApiException.invalid("请提供人物卡内容");
-        String data = encodeSheet(system, input.data());
+        String data = encodeSheet(input, (String) existing.get("data"));
         int changed = db.update("""
                 UPDATE character_sheets SET name=?,sheet_data=?::jsonb,revision=revision+1
                 WHERE owner_id=? AND id=? AND revision=?
@@ -185,10 +189,18 @@ class PersonalCharacters {
         }
     }
 
-    private String encodeSheet(String system, JsonNode payload) {
-        var data = validateData(payload, "COC7".equals(system));
+    private String encodeSheet(SheetInput input, String previousJson) {
+        String system = input.system();
+        var data = validateData(input.data(), "COC7".equals(system));
         CampaignPlaySessions.runtimeKeys(system).forEach(data::remove);
-        if ("COC7".equals(system)) CocCustomSkills.validate(data);
+        if ("COC7".equals(system)) {
+            if (Boolean.TRUE.equals(input.standardCreation())) {
+                var previous = new LinkedHashMap<String, String>();
+                if (previousJson != null) sheetData(previousJson, system).properties().forEach(field ->
+                        previous.put(field.getKey(), field.getValue().asText()));
+                CocCreationRules.validate(data, previous);
+            } else CocCustomSkills.validate(data);
+        }
         return encode(data);
     }
 

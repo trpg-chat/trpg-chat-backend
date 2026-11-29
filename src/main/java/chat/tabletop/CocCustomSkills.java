@@ -67,6 +67,10 @@ final class CocCustomSkills {
     }
 
     static void validate(Map<String, String> data) {
+        validate(data, true);
+    }
+
+    static void validate(Map<String, String> data, boolean allowLegacyPreset) {
         int spent = read(data.get(FIELD)).stream().mapToInt(Skill::interest).sum() + allocatedInterest(data);
         long preset = points(data.get(PRESET_INTEREST));
         String configured = data.get(INTEREST_BUDGET);
@@ -79,7 +83,7 @@ final class CocCustomSkills {
         }
         long intelligence = points(data.get("int"));
         long requiredIntelligence = preset / 2 + (preset % 2 + spent + 1) / 2;
-        if (spent > 0 && requiredIntelligence > intelligence) {
+        if ((spent > 0 || !allowLegacyPreset) && requiredIntelligence > intelligence) {
             throw ApiException.invalid("个人兴趣加点超过智力 × 2 的可用总额");
         }
     }

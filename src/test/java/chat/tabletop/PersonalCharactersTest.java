@@ -148,7 +148,20 @@ class PersonalCharactersTest {
         CocCustomSkills.validate(data);
         data.put("spot_hidden", "19");
         assertInvalid(() -> CocCustomSkills.validate(data));
-        data.put(CocCustomSkills.INTEREST_ALLOCATIONS, "{\"credit_rating\":1}");
+        data.put("cthulhu_mythos", "1");
+        data.put(CocCustomSkills.INTEREST_ALLOCATIONS, "{\"cthulhu_mythos\":1}");
+        assertInvalid(() -> CocCustomSkills.validate(data));
+    }
+
+    @Test
+    void creditRatingInterestCountsAgainstItsBudgetAndCannotExceedTheSkillTotal() {
+        var data = new java.util.HashMap<>(Map.of("credit_rating", "30", "int", "15",
+                CocCustomSkills.INTEREST_ALLOCATIONS, "{\"credit_rating\":30}"));
+        CocCustomSkills.validate(data);
+        data.put("int", "14");
+        assertInvalid(() -> CocCustomSkills.validate(data));
+        data.put("int", "15");
+        data.put("credit_rating", "29");
         assertInvalid(() -> CocCustomSkills.validate(data));
     }
 
