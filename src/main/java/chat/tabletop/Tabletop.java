@@ -23,6 +23,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -44,8 +45,10 @@ class Tabletop {
         Changed(long channelId) { this(channelId, false); }
     }
     record Settings(List<String> panels, Long mapFileId) {}
+    record Grid(int cellSize, int offsetX, int offsetY, boolean visible) {}
+    record MapScene(long fileId, Grid grid, List<Map<String, Object>> tokens) {}
     record State(List<String> panels, Long mapFileId, List<Map<String, Object>> files,
-                 List<Map<String, Object>> barrage) {}
+                 List<Map<String, Object>> barrage, MapScene mapScene) {}
 
     private final Database db;
     private final Permissions permissions;
@@ -76,7 +79,86 @@ class Tabletop {
                          WHERE b.channel_id=? ORDER BY b.id DESC LIMIT 100) recent ORDER BY id
                         """, channel)
                 : List.<Map<String, Object>>of();
-        return new State(settings.panels(), settings.mapFileId(), files, barrage);
+        var scene = settings.mapFileId() != null && settings.panels().contains("MAP")
+                ? mapScene(channel, settings.mapFileId()) : null;
+        return new State(settings.panels(), settings.mapFileId(), files, barrage, scene);
+    }
+
+    private MapScene mapScene(long channel, long fileId) {
+        var grid = db.find("SELECT cell_size,offset_x,offset_y,visible FROM tabletop_map_grids WHERE channel_id=? AND file_id=?", channel, fileId)
+                .map(row -> new Grid((int) row.get("cellSize"), (int) row.get("offsetX"), (int) row.get("offsetY"), (boolean) row.get("visible")))
+                .orElse(new Grid(64, 0, 0, false));
+        var tokens = db.rows("SELECT id,label,color,x,y FROM tabletop_map_tokens WHERE channel_id=? AND file_id=? ORDER BY id", channel, fileId);
+        return new MapScene(fileId, grid, tokens);
+    }
+
+    @Transactional
+    void updateGrid(long channel, long actor, long fileId, JsonNode body) {
+        lockMap(channel, actor, fileId);
+        var size = body.path("cellSize");
+        var visible = body.path("visible");
+        if (!size.isIntegralNumber() || !size.canConvertToInt() || size.intValue() < 8 || size.intValue() > 2000 || !visible.isBoolean()) {
+            throw ApiException.invalid("网格边长须为 8 至 2000 像素之间的整数");
+        }
+        int cellSize = size.intValue();
+        int offsetX = gridOffset(body.path("offsetX"), cellSize);
+        int offsetY = gridOffset(body.path("offsetY"), cellSize);
+        db.update("""
+                INSERT INTO tabletop_map_grids(channel_id,file_id,cell_size,offset_x,offset_y,visible) VALUES (?,?,?,?,?,?)
+                ON CONFLICT (channel_id,file_id) DO UPDATE SET cell_size=EXCLUDED.cell_size,offset_x=EXCLUDED.offset_x,
+                    offset_y=EXCLUDED.offset_y,visible=EXCLUDED.visible
+                """, channel, fileId, cellSize, offsetX, offsetY, visible.booleanValue());
+        events.publishEvent(new Changed(channel));
+    }
+
+    private static int gridOffset(JsonNode value, int size) {
+        if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() < 0 || value.intValue() >= size) {
+            throw ApiException.invalid("网格偏移须为小于每格边长的非负整数");
+        }
+        return value.intValue();
+    }
+
+    @Transactional
+    void addToken(long channel, long actor, long fileId, JsonNode body) {
+        lockMap(channel, actor, fileId);
+        var count = db.one("SELECT count(*) AS total FROM tabletop_map_tokens WHERE channel_id=? AND file_id=?", channel, fileId);
+        if ((long) count.get("total") >= 100) throw ApiException.invalid("每张地图最多可放置 100 个标记");
+        var label = Input.required(body.path("label").textValue(), 40, "标记名称");
+        var color = body.path("color").asText();
+        if (!Set.of("blue", "green", "amber", "red", "violet").contains(color)) throw ApiException.invalid("请选择有效的标记颜色");
+        db.update("INSERT INTO tabletop_map_tokens(channel_id,file_id,label,color,x,y) VALUES (?,?,?,?,?,?)",
+                channel, fileId, label, color, coordinate(body.path("x")), coordinate(body.path("y")));
+        events.publishEvent(new Changed(channel));
+    }
+
+    @Transactional
+    void moveToken(long channel, long actor, long fileId, long tokenId, JsonNode body) {
+        lockMap(channel, actor, fileId);
+        if (db.update("UPDATE tabletop_map_tokens SET x=?,y=? WHERE channel_id=? AND file_id=? AND id=?",
+                coordinate(body.path("x")), coordinate(body.path("y")), channel, fileId, tokenId) == 0) throw ApiException.missing();
+        events.publishEvent(new Changed(channel));
+    }
+
+    @Transactional
+    void removeToken(long channel, long actor, long fileId, long tokenId) {
+        lockMap(channel, actor, fileId);
+        if (db.update("DELETE FROM tabletop_map_tokens WHERE channel_id=? AND file_id=? AND id=?", channel, fileId, tokenId) == 0) {
+            throw ApiException.missing();
+        }
+        events.publishEvent(new Changed(channel));
+    }
+
+    private void lockMap(long channel, long actor, long fileId) {
+        verifyKind(permissions.lockChannel(channel, actor, "MANAGE_PANELS"));
+        var settings = settings(channel);
+        if (!settings.panels().contains("MAP")) throw ApiException.missing();
+        if (settings.mapFileId() == null || settings.mapFileId() != fileId) throw new ApiException(409, "当前地图已切换，请刷新后重试");
+    }
+
+    private static double coordinate(JsonNode value) {
+        double position = value.doubleValue();
+        if (!value.isNumber() || !Double.isFinite(position) || position < 0 || position > 1) throw ApiException.invalid("标记位置必须在地图内");
+        return position;
     }
 
     @Transactional
@@ -111,11 +193,14 @@ class Tabletop {
     }
 
     @Transactional
-    Map<String, Object> upload(long channel, long actor, MultipartFile file) {
+    Map<String, Object> upload(long channel, long actor, MultipartFile file, boolean activateMap) {
         var room = permissions.lockChannel(channel, actor, "UPLOAD_FILES");
         verifyKind(room);
         var panels = settings(channel).panels();
-        if (!panels.contains("MAP") && !panels.contains("FILES")) throw ApiException.missing();
+        if (activateMap) {
+            permissions.requireChannel(channel, actor, "MANAGE_PANELS");
+            if (!panels.contains("MAP")) throw ApiException.missing();
+        } else if (!panels.contains("MAP") && !panels.contains("FILES")) throw ApiException.missing();
         redis.limit("tabletop-upload", Long.toString(actor), 12, 60);
         if (file.isEmpty() || file.getSize() > MAX_FILE_SIZE) throw ApiException.invalid("文件大小须在 1 字节至 8 MiB 之间");
         var filename = Input.required(file.getOriginalFilename(), 160, "文件名").replaceAll("[\\p{Cntrl}/\\\\]", "_");
@@ -137,10 +222,15 @@ class Tabletop {
             throw ApiException.invalid("无法读取上传文件");
         }
         var contentType = fileType(contents);
+        if (activateMap && BINARY.equals(contentType)) throw ApiException.invalid("地图须为 PNG 或 JPEG 图片");
         var inserted = db.one("""
                 INSERT INTO tabletop_files(channel_id,uploader_id,name,content_type,size,contents)
                 VALUES (?,?,?,?,?,?) RETURNING id
                 """, channel, actor, filename, contentType, contents.length, contents);
+        if (activateMap) db.update("""
+                INSERT INTO tabletop_settings(channel_id,map_file_id) VALUES (?,?)
+                ON CONFLICT (channel_id) DO UPDATE SET map_file_id=EXCLUDED.map_file_id
+                """, channel, inserted.get("id"));
         var result = db.one("SELECT " + FILE_FIELDS
                 + " FROM tabletop_files f JOIN users u ON u.id=f.uploader_id WHERE f.id=?", inserted.get("id"));
         events.publishEvent(new Changed(channel));
@@ -263,7 +353,32 @@ class TabletopController {
 
     @PostMapping(path = "/files", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     Map<String, Object> upload(Accounts.Identity actor, @PathVariable long channel, @RequestPart("file") MultipartFile file) {
-        return tabletop.upload(channel, actor.id(), file);
+        return tabletop.upload(channel, actor.id(), file, false);
+    }
+
+    @PostMapping(path = "/maps", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    Map<String, Object> uploadMap(Accounts.Identity actor, @PathVariable long channel, @RequestPart("file") MultipartFile file) {
+        return tabletop.upload(channel, actor.id(), file, true);
+    }
+
+    @PutMapping("/maps/{fileId}/grid")
+    void updateGrid(Accounts.Identity actor, @PathVariable long channel, @PathVariable long fileId, @RequestBody JsonNode body) {
+        tabletop.updateGrid(channel, actor.id(), fileId, body);
+    }
+
+    @PostMapping("/maps/{fileId}/tokens")
+    void addToken(Accounts.Identity actor, @PathVariable long channel, @PathVariable long fileId, @RequestBody JsonNode body) {
+        tabletop.addToken(channel, actor.id(), fileId, body);
+    }
+
+    @PatchMapping("/maps/{fileId}/tokens/{tokenId}")
+    void moveToken(Accounts.Identity actor, @PathVariable long channel, @PathVariable long fileId, @PathVariable long tokenId, @RequestBody JsonNode body) {
+        tabletop.moveToken(channel, actor.id(), fileId, tokenId, body);
+    }
+
+    @DeleteMapping("/maps/{fileId}/tokens/{tokenId}")
+    void removeToken(Accounts.Identity actor, @PathVariable long channel, @PathVariable long fileId, @PathVariable long tokenId) {
+        tabletop.removeToken(channel, actor.id(), fileId, tokenId);
     }
 
     @GetMapping("/files/{id}")
