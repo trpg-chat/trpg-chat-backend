@@ -19,21 +19,39 @@ import org.springframework.web.bind.annotation.RestController;
 class AdminDashboard {
     private static final ZoneId TIME_ZONE = ZoneId.of("Asia/Shanghai");
 
+    private static final String WINDOW = """
+            WITH bounds AS (SELECT ?::timestamptz AS start_at, ?::timestamptz AS end_at)
+            """;
     // A sent message remains part of historical activity after it is soft-deleted.
     private static final String MESSAGES_IN_WINDOW = """
-            SELECT created_at,author_id,channel_id FROM messages WHERE created_at>=? AND created_at<?
+            SELECT created_at,author_id,channel_id FROM messages,bounds WHERE created_at>=start_at AND created_at<end_at
             UNION ALL
-            SELECT created_at,author_id,channel_id FROM campaign_side_messages WHERE created_at>=? AND created_at<?
+            SELECT created_at,author_id,channel_id FROM campaign_side_messages,bounds
+            WHERE created_at>=start_at AND created_at<end_at
             """;
-    private static final String DAILY_ACTIVITY = """
-            SELECT (sent.created_at AT TIME ZONE ?)::date AS day,
-                   count(DISTINCT sent.author_id) AS speakers,count(*) AS messages
-            FROM (%s) sent
+    private static final String DAILY_ACTIVITY = WINDOW + """
+            SELECT (events.created_at AT TIME ZONE ?)::date AS day,
+                   count(DISTINCT author_id) AS speakers,
+                   count(*) FILTER (WHERE metric='message') AS messages,
+                   count(*) FILTER (WHERE metric='account') AS new_accounts,
+                   count(*) FILTER (WHERE metric='server') AS new_servers,
+                   count(*) FILTER (WHERE metric='campaign') AS new_campaigns
+            FROM (
+                SELECT created_at,author_id,'message' AS metric FROM (%s) sent
+                UNION ALL
+                SELECT created_at,NULL,'account' FROM users,bounds WHERE created_at>=start_at AND created_at<end_at
+                UNION ALL
+                SELECT s.created_at,NULL,'server' FROM servers s,bounds
+                WHERE s.created_at>=start_at AND s.created_at<end_at
+                  AND NOT EXISTS (SELECT FROM public_campaigns pc WHERE pc.server_id=s.id)
+                UNION ALL
+                SELECT created_at,NULL,'campaign' FROM campaign_sessions,bounds
+                WHERE created_at>=start_at AND created_at<end_at
+            ) events
             GROUP BY 1
             """.formatted(MESSAGES_IN_WINDOW);
-    private static final String SUMMARY = """
+    private static final String SUMMARY = WINDOW + """
             SELECT count(*) AS accounts,
-                   count(*) FILTER (WHERE created_at>=? AND created_at<?) AS new_accounts,
                    (SELECT count(DISTINCT c.server_id) FROM (%s) sent
                     JOIN channels c ON c.id=sent.channel_id) AS active_servers,
                    (SELECT count(*) FROM campaign_sessions cs JOIN channels c ON c.id=cs.channel_id
@@ -49,7 +67,7 @@ class AdminDashboard {
         this.db = db;
     }
 
-    record Day(LocalDate date, long speakers, long messages) {}
+    record Day(LocalDate date, long speakers, long messages, long newAccounts, long newServers, long newCampaigns) {}
     record Today(LocalDate date, long speakers, long messages, long newAccounts, long activeServers) {}
     record Totals(long accounts, long runningCampaigns, long openReports) {}
     record Overview(OffsetDateTime asOf, String timezone, Today today, Totals totals, List<Day> series) {}
@@ -65,18 +83,19 @@ class AdminDashboard {
         OffsetDateTime startOfToday = today.atStartOfDay(TIME_ZONE).toOffsetDateTime();
 
         var byDay = new HashMap<LocalDate, Day>();
-        for (var row : db.rows(DAILY_ACTIVITY, TIME_ZONE.getId(), start, asOf, start, asOf)) {
+        for (var row : db.rows(DAILY_ACTIVITY, start, asOf, TIME_ZONE.getId())) {
             var date = ((Date) row.get("day")).toLocalDate();
-            byDay.put(date, new Day(date, (long) row.get("speakers"), (long) row.get("messages")));
+            byDay.put(date, new Day(date, (long) row.get("speakers"), (long) row.get("messages"),
+                    (long) row.get("newAccounts"), (long) row.get("newServers"), (long) row.get("newCampaigns")));
         }
         List<Day> series = firstDay.datesUntil(today.plusDays(1))
-                .map(date -> byDay.getOrDefault(date, new Day(date, 0, 0)))
+                .map(date -> byDay.getOrDefault(date, new Day(date, 0, 0, 0, 0, 0)))
                 .toList();
-        var summary = db.one(SUMMARY, startOfToday, asOf, startOfToday, asOf, startOfToday, asOf);
+        var summary = db.one(SUMMARY, startOfToday, asOf);
         Day lastDay = series.getLast();
         return new Overview(asOf, TIME_ZONE.getId(),
                 new Today(today, lastDay.speakers(), lastDay.messages(),
-                        (long) summary.get("newAccounts"), (long) summary.get("activeServers")),
+                        lastDay.newAccounts(), (long) summary.get("activeServers")),
                 new Totals((long) summary.get("accounts"), (long) summary.get("runningCampaigns"),
                         (long) summary.get("openReports")),
                 series);
