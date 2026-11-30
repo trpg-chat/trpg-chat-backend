@@ -3,6 +3,10 @@ package chat.tabletop;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,13 +19,17 @@ import org.springframework.web.bind.annotation.*;
 
 @Service
 class CampaignPlaySessions {
-    private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "luck_current", "armor_current", "movement_current", "cash_current", "ammo_current", "conditions");
+    private static final Set<String> COC = Set.of("hp_current", "mp_current", "san_current", "san_session_start", "san_day_start", "san_day_loss", "luck_current", "credit_rating_current", "armor_current", "movement_current", "cash_current", "ammo_current", "conditions");
+    private static final List<String> NEW_COC_STATE = List.of("san_day_start", "san_day_loss", "credit_rating_current");
     private static final Set<String> DND = Set.of("hitPoints", "temporaryHitPoints", "remainingHitDice", "heroicInspiration", "deathSaveSuccesses", "deathSaveFailures", "exhaustion", "conditions", "pactSlotsRemaining", "spellSlots1Remaining", "spellSlots2Remaining", "spellSlots3Remaining", "spellSlots4Remaining", "spellSlots5Remaining", "spellSlots6Remaining", "spellSlots7Remaining", "spellSlots8Remaining", "spellSlots9Remaining");
-    private static final String SESSION = "id,started_at,ended_at";
+    private static final String SESSION = "id,started_at,ended_at,2 AS coc_rules_version";
     private static final String CHARACTERS = """
             SELECT p.character_id,COALESCE(r.name,c.name) AS name,c.system_key AS system,p.revision,
                    CASE WHEN b.character_id IS NULL THEN p.active_for_checks ELSE b.character_id=p.character_id END AS active_for_checks,
-                   p.state_values::text AS values
+                   p.state_values::text AS values,s.ended_at,
+                   COALESCE(r.sheet_data,c.sheet_data)->>'cthulhu_mythos' AS mythos,
+                   COALESCE(r.sheet_data,c.sheet_data)->>'con' AS constitution,
+                   COALESCE(r.sheet_data,c.sheet_data)->>'siz' AS size
             FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id AND c.owner_id=p.owner_id
             JOIN campaign_play_sessions s ON p.session_id=s.id JOIN campaign_sessions cs ON cs.channel_id=p.channel_id
             LEFT JOIN campaign_character_bindings b ON s.ended_at IS NULL AND b.channel_id=p.channel_id AND b.user_id=p.owner_id AND b.system=cs.rule_system
@@ -39,13 +47,26 @@ class CampaignPlaySessions {
             LEFT JOIN character_sheet_revisions r ON r.character_id=b.character_id AND r.revision=b.revision
             WHERE (cs.rule_system IS NULL OR cs.rule_system=c.system_key) AND (b.character_id IS NULL OR b.character_id=p.character_id)
             """;
+    private static final String STATE_CARD = """
+            SELECT c.system_key AS system,COALESCE(r.sheet_data,c.sheet_data)->>'cthulhu_mythos' AS mythos,
+                   COALESCE(r.sheet_data,c.sheet_data)->>'con' AS constitution,
+                   COALESCE(r.sheet_data,c.sheet_data)->>'siz' AS size
+            FROM character_sheets c
+            LEFT JOIN campaign_sessions cs ON cs.channel_id=?
+            LEFT JOIN campaign_character_bindings b ON b.channel_id=cs.channel_id AND b.user_id=c.owner_id
+                AND b.system=cs.rule_system AND b.character_id=c.id
+            LEFT JOIN character_sheet_revisions r ON r.character_id=b.character_id AND r.revision=b.revision
+            WHERE c.id=? AND c.owner_id=?
+            """;
     private final Database db;
     private final Campaigns campaigns;
     private final ObjectMapper json;
     private final ApplicationEventPublisher events;
+    private final CampaignCocGrowth growth;
 
     CampaignPlaySessions(Database db, Campaigns campaigns, ObjectMapper json, ApplicationEventPublisher events) {
         this.db=db; this.campaigns=campaigns; this.json=json; this.events=events;
+        this.growth = new CampaignCocGrowth(db);
     }
 
     private Map<String,Object> scope(long channel, long actor, boolean lock, boolean manager) {
@@ -58,8 +79,14 @@ class CampaignPlaySessions {
 
     @Transactional(readOnly=true)
     List<Map<String,Object>> list(long channel, long actor) {
-        scope(channel, actor, false, false);
-        return db.rows("SELECT " + SESSION + " FROM campaign_play_sessions WHERE channel_id=? ORDER BY id DESC", channel);
+        var room = scope(channel, actor, false, false);
+        return db.rows("SELECT " + SESSION + """
+                ,EXISTS (
+                    SELECT 1 FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id
+                    WHERE p.session_id=s.id AND c.system_key='COC7' AND (? OR p.owner_id=?)
+                ) AS has_coc_characters
+                FROM campaign_play_sessions s WHERE s.channel_id=? ORDER BY s.id DESC
+                """, campaigns.canManage(room, actor), actor, channel);
     }
 
     @Transactional
@@ -91,12 +118,55 @@ class CampaignPlaySessions {
         return db.rows(CHARACTERS+" WHERE p.channel_id=? AND p.session_id=? AND p.owner_id=? ORDER BY p.character_id", channel, session, actor).stream().map(this::decode).toList();
     }
 
+    @Transactional(readOnly=true)
+    Map<String,Object> previousState(long channel, long actor, long session, long character) {
+        var scope = scope(channel, actor, false, false);
+        db.one("SELECT id FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        var card = db.one(STATE_CARD, channel, character, actor);
+        String system = (String) card.get("system");
+        if (scope.get("ruleSystem") != null && !system.equals(scope.get("ruleSystem"))) {
+            throw ApiException.invalid("请选择符合本团规则的角色卡");
+        }
+        return previousState(channel, actor, session, character, card);
+    }
+
+    private Map<String,Object> previousState(long channel, long actor, long session, long character, Map<String,Object> card) {
+        String system = (String) card.get("system");
+        long before = session;
+        while (true) {
+            var row = db.find("""
+                    SELECT p.session_id,s.started_at,p.state_values::text AS values
+                    FROM campaign_play_characters p JOIN campaign_play_sessions s ON s.id=p.session_id AND s.channel_id=p.channel_id
+                    WHERE p.channel_id=? AND p.owner_id=? AND p.character_id=? AND p.session_id<?
+                          AND s.ended_at IS NOT NULL AND p.state_values<>'{}'::jsonb
+                    ORDER BY p.session_id DESC LIMIT 1
+                    """, channel, actor, character, before).orElse(null);
+            if (row == null) return null;
+            var usable = json.createObjectNode();
+            readValues((String) row.get("values")).properties().forEach(field -> {
+                if (!field.getValue().isTextual() || field.getValue().textValue().isBlank()) return;
+                try {
+                    var validated = validateValues(system, json.createObjectNode().set(field.getKey(), field.getValue()));
+                    usable.put(field.getKey(), validated.get(field.getKey()));
+                } catch (ApiException invalid) {
+                    // Earlier rows remain intact even if they have no usable values to inherit.
+                }
+            });
+            if (!usable.isEmpty()) {
+                if ("COC7".equals(system)) effectiveCocValues(usable, CocLimits.of(card));
+                row.put("values", usable);
+                return row;
+            }
+            before = (long) row.get("sessionId");
+        }
+    }
+
     @Transactional
     Map<String,Object> save(long channel, long actor, long session, long character, JsonNode input) {
         var scope=scope(channel, actor, true, false);
         var run = db.one("SELECT ended_at FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
         if (run.get("endedAt") != null) throw ApiException.invalid("场次已结束，不能修改人物状态");
-        var card = db.one("SELECT system_key AS system FROM character_sheets WHERE id=? AND owner_id=?", character, actor);
+        var card = db.one(STATE_CARD, channel, character, actor);
         String system = (String) card.get("system");
         if (!"COC7".equals(system) && !"DND2024".equals(system)) throw ApiException.invalid("场次仅支持 COC7 和 DND2024 人物卡");
         if (scope.get("ruleSystem")!=null && !system.equals(scope.get("ruleSystem"))) throw ApiException.invalid("请选择符合本团规则的角色卡");
@@ -104,8 +174,34 @@ class CampaignPlaySessions {
         if (binding!=null && binding.longValue()!=character) throw ApiException.invalid("请使用本团已选定的出场角色更新场次状态");
         if (!input.isObject() || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToInt() || input.path("revision").intValue()<0) throw ApiException.invalid("请提供有效的状态版本");
         int revision=input.path("revision").intValue();
+        JsonNode provided = input.get("values");
+        var cleared = new ArrayList<String>();
+        if ("COC7".equals(system) && provided instanceof ObjectNode object) {
+            var copy = object.deepCopy();
+            for (String key : NEW_COC_STATE) {
+                if (copy.path(key).isNull()) {
+                    cleared.add(key);
+                    copy.remove(key);
+                }
+            }
+            provided = copy;
+        }
+        var next = validateValues(system, provided);
         String values;
-        try { values=json.writeValueAsString(validateValues(system, input.get("values"))); }
+        try {
+            if ("COC7".equals(system)) {
+                var limits = CocLimits.of(card);
+                checkCocLimits(channel, actor, session, character, revision, next, limits);
+                if (next.containsKey("san_day_start") && !next.containsKey("san_session_start")) {
+                    next.put("san_session_start", Integer.toString(Math.min(Integer.parseInt(next.get("san_day_start")), limits.sanity())));
+                }
+                if (revision > 0) {
+                    if (cleared.contains("san_day_start")) next.put("san_session_start", null);
+                    cleared.forEach(key -> next.put(key, null));
+                }
+            }
+            values=json.writeValueAsString(next);
+        }
         catch (JsonProcessingException error) { throw new IllegalStateException(error); }
         int changed;
         if (revision==0) {
@@ -116,6 +212,52 @@ class CampaignPlaySessions {
         if (changed==0) throw new ApiException(409,"人物状态已更新，请刷新后重试");
         if (binding!=null) CampaignCharacterBindings.syncActive(db,channel,actor,character);
         return decode(db.one(CHARACTERS+" WHERE p.session_id=? AND p.channel_id=? AND p.character_id=? AND p.owner_id=?", session, channel, character, actor));
+    }
+
+    private record CocLimits(int sanity, Integer hitPoints) {
+        static CocLimits of(Map<String,Object> card) {
+            var con = CharacterChecks.cocCardNumber((String) card.get("constitution"), 1, 999);
+            var siz = CharacterChecks.cocCardNumber((String) card.get("size"), 1, 999);
+            return new CocLimits(CharacterChecks.cocSanityMaximum((String) card.get("mythos")),
+                    con == null || siz == null ? null : (con + siz) / 10);
+        }
+
+        int maximum(String key) {
+            return key.equals("hp_current") ? hitPoints == null ? Integer.MAX_VALUE : hitPoints : sanity;
+        }
+    }
+
+    private void checkCocLimits(long channel, long actor, long session, long character, int revision,
+                                Map<String, String> values, CocLimits limits) {
+        var overLimit = List.of("hp_current", "san_current", "san_session_start").stream()
+                .filter(key -> Integer.parseInt(values.getOrDefault(key, "0")) > limits.maximum(key)).toList();
+        if (overLimit.isEmpty()) return;
+        JsonNode previous = null;
+        if (revision > 0) {
+            var row = db.find("""
+                    SELECT state_values::text AS values FROM campaign_play_characters
+                    WHERE session_id=? AND channel_id=? AND character_id=? AND owner_id=? AND revision=?
+                    """, session, channel, character, actor, revision)
+                    .orElseThrow(() -> new ApiException(409, "人物状态已更新，请刷新后重试"));
+            previous = readValues((String) row.get("values"));
+        }
+        for (String key : overLimit) {
+            int maximum = limits.maximum(key);
+            if (previous != null && Integer.valueOf(values.get(key))
+                    .equals(CharacterChecks.cocCardNumber(previous.path(key).asText(), 0, Integer.MAX_VALUE))) continue;
+            throw ApiException.invalid((key.equals("hp_current") ? "生命" : "理智") + "不能超过当前角色卡的上限 " + maximum);
+        }
+    }
+
+    private static void effectiveCocValues(ObjectNode values, CocLimits limits) {
+        Integer oldDay = CharacterChecks.cocCardNumber(values.path("san_session_start").asText(), 0, Integer.MAX_VALUE);
+        Integer day = CharacterChecks.cocCardNumber(values.path("san_day_start").asText(), 0, 99);
+        if (oldDay == null && day != null) values.put("san_session_start", Integer.toString(day));
+        for (String key : List.of("hp_current", "san_current", "san_session_start")) {
+            Integer value = CharacterChecks.cocCardNumber(values.path(key).asText(), 0, Integer.MAX_VALUE);
+            if (value != null && value > limits.maximum(key)) values.put(key, Integer.toString(limits.maximum(key)));
+        }
+        if (day == null && oldDay != null) values.put("san_day_start", Integer.toString(Math.min(oldDay, 99)));
     }
 
     @Transactional(readOnly=true)
@@ -196,61 +338,58 @@ class CampaignPlaySessions {
     }
 
     // Called after message insertion within the send transaction and its server lock.
-    // A failed roll never touches existing marks; retries/repeated successes use unique keys.
     void recordSuccess(long channel, long actor, CheckRoll roll, long message) {
-        if (roll == null || !"cocSkill".equals(roll.result().check().kind())
-                || roll.result().dice().outcome() == null || !roll.result().dice().outcome().endsWith("检定通过")) return;
-        var check = roll.result().check();
-        String skillKey = growthKey(check);
-        db.update("""
-                INSERT INTO campaign_coc_skill_marks(channel_id,character_id,owner_id,skill_key,skill_label)
-                VALUES (?,?,?,?,?) ON CONFLICT (channel_id,character_id,skill_key) DO NOTHING
-                """, channel, roll.characterId(), actor, skillKey, check.label());
-        db.update("""
-                INSERT INTO campaign_coc_skill_mark_sources(channel_id,character_id,skill_key,session_id,message_id)
-                VALUES (?,?,?,?,?) ON CONFLICT (channel_id,character_id,skill_key,session_id) DO NOTHING
-                """, channel, roll.characterId(), skillKey, roll.sessionId(), message);
-        events.publishEvent(new Tabletop.Changed(channel));
-    }
-
-    static String growthKey(CharacterChecks.Check check) {
-        // Legacy free-text rows have ordinal IDs; retain identity if those lines move.
-        return check.id().matches("extra[0-9]+")
-                ? "legacy:" + check.label().replaceAll("(?U)\\s+", " ").strip().toLowerCase(java.util.Locale.ROOT)
-                : check.id();
+        if (growth.recordSuccess(channel, actor, roll, message)) events.publishEvent(new Tabletop.Changed(channel));
     }
 
     @Transactional(readOnly=true)
     List<Map<String,Object>> skillMarks(long channel, long actor) {
         scope(channel, actor, false, false);
-        var rows = db.rows("""
-                SELECT m.character_id,c.name,m.skill_key,m.skill_label,m.marked_at,
-                       p.session_id,p.message_id,p.marked_at AS source_marked_at,s.started_at,s.ended_at
-                FROM campaign_coc_skill_marks m
-                JOIN character_sheets c ON c.id=m.character_id AND c.owner_id=m.owner_id
-                LEFT JOIN campaign_coc_skill_mark_sources p
-                  ON p.channel_id=m.channel_id AND p.character_id=m.character_id AND p.skill_key=m.skill_key
-                LEFT JOIN campaign_play_sessions s ON s.id=p.session_id AND s.channel_id=p.channel_id
-                WHERE m.channel_id=? AND m.owner_id=?
-                ORDER BY m.character_id,m.marked_at,m.skill_key,p.session_id
-                """, channel, actor);
-        var marks = new LinkedHashMap<List<Object>,Map<String,Object>>();
-        for (var row : rows) {
-            var key = List.of(row.get("characterId"), row.get("skillKey"));
-            var mark = marks.computeIfAbsent(key, ignored -> {
-                var entry = new LinkedHashMap<String,Object>();
-                for (String field : List.of("characterId", "name", "skillKey", "skillLabel", "markedAt")) entry.put(field, row.get(field));
-                entry.put("sources", new java.util.ArrayList<Map<String,Object>>());
-                return entry;
-            });
-            if (row.get("sessionId") != null) {
-                var source = new LinkedHashMap<String,Object>();
-                for (String field : List.of("sessionId", "messageId", "sourceMarkedAt", "startedAt", "endedAt")) source.put(field, row.get(field));
-                @SuppressWarnings("unchecked") var sources = (List<Map<String,Object>>) mark.get("sources");
-                sources.add(source);
+        return growth.playerMarks(channel, actor);
+    }
+
+    @Transactional(readOnly=true)
+    List<CampaignCocGrowth.Investigator> keeperMarks(long channel, long actor, long session) {
+        scope(channel, actor, false, true);
+        return keeperMarks(channel, session);
+    }
+
+    private List<CampaignCocGrowth.Investigator> keeperMarks(long channel, long session) {
+        var run = db.one("SELECT ended_at FROM campaign_play_sessions WHERE channel_id=? AND id=?", channel, session);
+        var characters = db.rows("""
+                SELECT p.character_id,c.name FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id
+                WHERE p.channel_id=? AND p.session_id=? AND c.system_key='COC7' ORDER BY c.name,p.character_id
+                """, channel, session);
+        var contexts = new LinkedHashMap<Long,CharacterChecks.Context>();
+        if (run.get("endedAt") == null) {
+            for (var row : db.rows(CHECK_CONTEXT + " AND s.channel_id=? AND s.id=? AND c.system_key='COC7'", channel, session)) {
+                contexts.put((Long) row.get("characterId"), decodeContext(row));
             }
         }
-        return List.copyOf(marks.values());
+        return growth.keeperMarks(channel, session, characters, contexts);
+    }
+
+    @Transactional
+    void correctMark(long channel, long actor, long session, long character, String skillKey, Boolean marked) {
+        scope(channel, actor, true, true);
+        String canonical = CharacterChecks.canonicalGrowthIdentity(skillKey);
+        var skill = keeperMarks(channel, session).stream().filter(target -> target.characterId() == character)
+                .flatMap(target -> target.skills().stream()).filter(item -> item.editable() && item.skillKey().equals(canonical)).findFirst()
+                .orElseThrow(() -> ApiException.invalid("请选择该角色本场可裁定的成长技能"));
+        growth.correct(channel, session, new CampaignCocGrowth.Correction(character, canonical, skill.skillLabel(), marked));
+        events.publishEvent(new Tabletop.Changed(channel));
+    }
+
+    @Transactional
+    void settleMarks(long channel, long actor, long session, long character, Instant through) {
+        scope(channel, actor, true, true);
+        var target = db.one("""
+                SELECT clock_timestamp() AS now FROM campaign_play_characters p JOIN character_sheets c ON c.id=p.character_id
+                WHERE p.channel_id=? AND p.session_id=? AND p.character_id=? AND c.system_key='COC7'
+                """, channel, session, character);
+        if (through.isAfter((Instant) target.get("now"))) throw ApiException.invalid("成长结算时间超出当前范围");
+        growth.settle(channel, session, character, through);
+        events.publishEvent(new Tabletop.Changed(channel));
     }
 
     private CharacterChecks.Context decodeContext(Map<String,Object> row) {
@@ -287,7 +426,8 @@ class CampaignPlaySessions {
                 field.setValue(value);
                 continue;
             }
-            long max=key.startsWith("san_") || key.equals("luck_current") ? 99 : key.startsWith("deathSave") ? 3 : key.equals("exhaustion") ? 6 : Integer.MAX_VALUE;
+            long max=List.of("san_current", "san_session_start", "san_day_start", "luck_current", "credit_rating_current").contains(key)
+                    ? 99 : key.startsWith("deathSave") ? 3 : key.equals("exhaustion") ? 6 : Integer.MAX_VALUE;
             try {
                 if (!value.matches("[0-9]+") || Long.parseLong(value)>max) throw new NumberFormatException();
             } catch (NumberFormatException error) { throw ApiException.invalid("场次资源须为有效范围内的非负整数："+key); }
@@ -297,7 +437,15 @@ class CampaignPlaySessions {
     }
 
     private Map<String,Object> decode(Map<String,Object> row) {
-        try { row.put("values", json.readTree((String)row.get("values"))); return row; }
+        var values = readValues((String) row.get("values"));
+        if (row.remove("endedAt") == null && "COC7".equals(row.get("system"))) effectiveCocValues(values, CocLimits.of(row));
+        for (String key : List.of("mythos", "constitution", "size")) row.remove(key);
+        row.put("values", values);
+        return row;
+    }
+
+    private ObjectNode readValues(String raw) {
+        try { return (ObjectNode) json.readTree(raw); }
         catch (JsonProcessingException error) { throw new IllegalStateException(error); }
     }
 }
@@ -313,10 +461,45 @@ class CampaignPlaySessionsController {
     Map<String,Object> start(Accounts.Identity actor,@PathVariable long channel) { return sessions.start(channel,actor.id()); }
     @GetMapping("/skill-marks")
     List<Map<String,Object>> skillMarks(Accounts.Identity actor, @PathVariable long channel) { return sessions.skillMarks(channel,actor.id()); }
+    @GetMapping("/{session}/skill-marks")
+    List<CampaignCocGrowth.Investigator> keeperMarks(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session) {
+        return sessions.keeperMarks(channel, actor.id(), session);
+    }
+    @PutMapping("/{session}/skill-marks")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void correctMark(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session, @RequestBody JsonNode input) {
+        var marked = input.path("marked");
+        if (!marked.isBoolean() && !marked.isNull()) throw ApiException.invalid("请选择勾选、取消或恢复自动记录");
+        String key = Input.required(input.path("skillKey").textValue(), 4_100, "成长技能");
+        sessions.correctMark(channel, actor.id(), session, growthCharacter(input), key, marked.isNull() ? null : marked.booleanValue());
+    }
+    @PostMapping("/{session}/skill-marks/settle")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void settleMarks(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session, @RequestBody JsonNode input) {
+        String through = input.path("through").textValue();
+        if (through == null) throw ApiException.invalid("请先读取待成长标记再结算");
+        try {
+            sessions.settleMarks(channel, actor.id(), session, growthCharacter(input), Instant.parse(through));
+        } catch (DateTimeParseException error) {
+            throw ApiException.invalid("请先读取待成长标记再结算");
+        }
+    }
+    private static long growthCharacter(JsonNode input) {
+        var character = input.path("characterId");
+        if (!character.isIntegralNumber() || !character.canConvertToLong() || character.longValue() <= 0) {
+            throw ApiException.invalid("请选择有效的调查员");
+        }
+        return character.longValue();
+    }
     @PatchMapping("/{session}")
     Map<String,Object> close(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.close(channel,actor.id(),session); }
     @GetMapping("/{session}/characters")
     List<Map<String,Object>> characters(Accounts.Identity actor,@PathVariable long channel,@PathVariable long session) { return sessions.characters(channel,actor.id(),session); }
+    @GetMapping("/{session}/characters/{character}/previous-state")
+    Map<String,Object> previousState(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session,
+                                     @PathVariable long character) {
+        return sessions.previousState(channel, actor.id(), session, character);
+    }
     @GetMapping("/{session}/characters/{character}/checks")
     CharacterChecks.Preview checks(Accounts.Identity actor, @PathVariable long channel, @PathVariable long session,
                                    @PathVariable long character) {

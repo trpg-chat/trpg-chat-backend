@@ -3,10 +3,12 @@ package chat.tabletop;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 final class CocCustomSkills {
@@ -67,11 +69,11 @@ final class CocCustomSkills {
     }
 
     static void validate(Map<String, String> data) {
-        validate(data, true);
+        validate(data, true, Set.of(), null);
     }
 
-    static void validate(Map<String, String> data, boolean allowLegacyPreset) {
-        int spent = read(data.get(FIELD)).stream().mapToInt(Skill::interest).sum() + allocatedInterest(data);
+    static void validate(Map<String, String> data, boolean allowLegacyPreset, Set<String> ignoredAllocations, Map<String, String> previous) {
+        int spent = read(data.get(FIELD)).stream().mapToInt(Skill::interest).sum() + allocatedInterest(data, ignoredAllocations, previous);
         long preset = points(data.get(PRESET_INTEREST));
         String configured = data.get(INTEREST_BUDGET);
         if (configured != null && !configured.isBlank()) {
@@ -81,28 +83,33 @@ final class CocCustomSkills {
             }
             return;
         }
-        long intelligence = points(data.get("int"));
+        Integer valid = CharacterChecks.cocCardNumber(data.get("int"), 1, 999);
+        long intelligence = previous == null ? points(data.get("int")) : valid == null ? 0 : valid;
         long requiredIntelligence = preset / 2 + (preset % 2 + spent + 1) / 2;
         if ((spent > 0 || !allowLegacyPreset) && requiredIntelligence > intelligence) {
             throw ApiException.invalid("个人兴趣加点超过智力 × 2 的可用总额");
         }
     }
 
-    private static int allocatedInterest(Map<String, String> data) {
+    private static int allocatedInterest(Map<String, String> data, Set<String> ignoredAllocations, Map<String, String> previous) {
         String serialized = data.get(INTEREST_ALLOCATIONS);
         if (serialized == null || serialized.isBlank()) return 0;
         try {
             var allocations = JSON.reader().with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(serialized);
             if (allocations != null && allocations.isObject()) {
+                var oldAllocations = CocSkillRules.metadata(previous == null ? null : previous.get(INTEREST_ALLOCATIONS));
                 int total = 0;
                 for (var allocation : allocations.properties()) {
                     String key = allocation.getKey();
                     var amount = allocation.getValue();
+                    long score = points(data.get(key));
+                    boolean preserved = previous != null && score == points(previous.get(key))
+                            && amount.equals(oldAllocations.path(key));
                     if (!CharacterChecks.allowsCocInterest(key) || !amount.isIntegralNumber() || !amount.canConvertToInt()
-                            || amount.intValue() < 1 || amount.intValue() > 999 || amount.intValue() > points(data.get(key))) {
+                            || amount.intValue() < 1 || amount.intValue() > 999 || amount.intValue() > score && !preserved) {
                         throw ApiException.invalid("请检查个人兴趣点的技能和加点数值");
                     }
-                    total += amount.intValue();
+                    if (!ignoredAllocations.contains(key)) total += amount.intValue();
                 }
                 return total;
             }
@@ -125,8 +132,8 @@ final class CocCustomSkills {
     private static long points(String value) {
         if (value == null || value.isBlank()) return 0;
         try {
-            return Math.max(0, Long.parseLong(value.strip()));
-        } catch (NumberFormatException invalid) {
+            return Math.max(0, new BigDecimal(value.strip()).longValueExact());
+        } catch (NumberFormatException | ArithmeticException invalid) {
             return 0;
         }
     }

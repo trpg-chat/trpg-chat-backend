@@ -198,7 +198,7 @@ class PersonalCharacters {
                 var previous = new LinkedHashMap<String, String>();
                 if (previousJson != null) sheetData(previousJson, system).properties().forEach(field ->
                         previous.put(field.getKey(), field.getValue().asText()));
-                CocCreationRules.validate(data, previous);
+                CocCreationRules.validate(data, previous, previousJson == null);
             } else CocCustomSkills.validate(data);
         }
         return encode(data);

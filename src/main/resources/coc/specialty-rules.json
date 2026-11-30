@@ -1,0 +1,25 @@
+{
+  "fighting_other": [
+    { "name": "斧", "base": 15, "aliases": ["斧头", "斧頭", "axe", "ax"] },
+    { "name": "链锯", "base": 10, "aliases": ["鏈鋸", "电锯", "電鋸", "chainsaw", "chain saw"] },
+    { "name": "连枷", "base": 10, "aliases": ["連枷", "链枷", "鏈枷", "flail"] },
+    { "name": "绞索", "base": 15, "aliases": ["絞索", "绞具", "絞具", "garrote", "garrotte"] },
+    { "name": "矛", "base": 20, "aliases": ["长矛", "長矛", "spear"] },
+    { "name": "剑", "base": 20, "aliases": ["劍", "sword"] },
+    { "name": "鞭", "base": 5, "aliases": ["鞭子", "whip"] }
+  ],
+  "firearms_other": [
+    { "name": "弓术", "base": 15, "aliases": ["弓術", "弓", "弓箭", "bow", "archery"] },
+    { "name": "喷火器", "base": 10, "aliases": ["噴火器", "火焰喷射器", "火焰噴射器", "flamethrower"] },
+    { "name": "重武器", "base": 10, "aliases": ["heavy weapons", "heavy weapon"] },
+    { "name": "机枪", "base": 10, "aliases": ["機槍", "machine gun", "machinegun"] },
+    { "name": "步枪 / 霰弹枪", "base": 25, "aliases": ["步槍 / 霰彈槍", "步枪", "步槍", "霰弹枪", "霰彈槍", "散弹枪", "散彈槍", "步枪/散弹枪", "来复枪", "來復槍", "步/霰", "霰弹", "来复", "rifle/shotgun", "rifle", "shotgun", "rifles/shotguns"] },
+    { "name": "冲锋枪", "base": 15, "aliases": ["衝鋒槍", "沖鋒槍", "submachine gun", "sub-machine gun", "smg"] }
+  ],
+  "science": [
+    { "name": "数学", "base": 10, "aliases": ["數學", "math", "maths", "mathematics"] },
+    { "name": "密码学", "base": 1, "aliases": ["密碼學", "cryptography"] },
+    { "name": "取证科学", "base": 1, "aliases": ["取证", "取證", "取證科學", "司法", "司法科学", "司法科學", "法庭科学", "法证学", "forensics", "forensic science"] },
+    { "name": "气象学", "base": 1, "aliases": ["氣象學", "气象", "氣象", "meteorology"] }
+  ]
+}

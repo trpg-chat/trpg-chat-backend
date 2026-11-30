@@ -1,0 +1,61 @@
+{
+  "fighting_other": {
+    "斗殴": ["鬥毆", "brawl", "brawling"]
+  },
+  "firearms_other": {
+    "手枪": ["手槍", "handgun", "pistol"]
+  },
+  "science": {
+    "生物学": ["生物", "生物學", "biology"],
+    "动物学": ["动物", "動物", "動物學", "zoology"],
+    "植物学": ["植物", "植物學", "botany"],
+    "工程学": ["工程", "工程學", "engineering"],
+    "化学": ["化學", "chemistry"],
+    "地质学": ["地质", "地質", "地質學", "geology"],
+    "天文学": ["天文", "天文學", "astronomy"],
+    "物理学": ["物理", "物理學", "physics"],
+    "药学": ["藥學", "pharmacy"]
+  },
+  "art_craft": {
+    "摄影": ["攝影", "photography"],
+    "表演": ["acting"],
+    "木工": ["木匠", "carpentry"],
+    "文学": ["文學", "literature"],
+    "厨艺": ["廚藝", "烹饪", "烹飪", "cooking"],
+    "歌唱": ["演唱", "singing"],
+    "绘画": ["繪畫", "painting"],
+    "书法": ["書法", "calligraphy"],
+    "乐器": ["樂器", "musical instrument"],
+    "舞蹈": ["dancing"],
+    "制图": ["製圖"],
+    "修复": ["修復", "restoration"],
+    "伪造": ["偽造", "forgery"]
+  },
+  "language_other": {
+    "汉语": ["漢語", "中文", "chinese"],
+    "英语": ["英語", "英文", "english"],
+    "法语": ["法語", "法文", "french"],
+    "德语": ["德語", "德文", "german"],
+    "日语": ["日語", "日文", "japanese"],
+    "拉丁语": ["拉丁語", "拉丁文", "latin"],
+    "希伯来语": ["希伯來語", "希伯来文", "希伯來文", "hebrew"],
+    "梵语": ["梵語", "梵文", "sanskrit"]
+  },
+  "pilot": {
+    "飞行器": ["飛行器", "飞机", "飛機", "aircraft"],
+    "船艇": ["小艇", "船舶", "boat"],
+    "热气球": ["熱氣球", "hot air balloon"]
+  },
+  "survival": {
+    "林地": ["woodland"],
+    "山地": ["山区", "山區", "mountains"],
+    "海上": ["海洋", "sea"],
+    "沙漠": ["desert"],
+    "极地": ["極地", "polar"]
+  },
+  "lore": {
+    "地方传说": ["地方傳說", "local legends"],
+    "民间传说": ["民間傳說", "folklore"],
+    "宗教传说": ["宗教傳說", "religious legends"]
+  }
+}

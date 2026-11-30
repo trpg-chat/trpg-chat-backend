@@ -48,6 +48,18 @@ class AdminUsers {
         return user;
     }
 
+    @Transactional(readOnly = true)
+    Map<String, Object> loginHistory(long id, int page) {
+        if (page < 0 || page > 100_000) throw ApiException.invalid("无效的页码");
+        db.one("SELECT id FROM users WHERE id=?", id);
+        var rows = db.rows("""
+                SELECT id,logged_in_at,host(source_ip) AS source_ip
+                FROM user_login_history WHERE user_id=?
+                ORDER BY logged_in_at DESC,id DESC LIMIT ? OFFSET ?
+                """, id, PAGE_SIZE + 1, page * PAGE_SIZE);
+        return Map.of("items", rows.stream().limit(PAGE_SIZE).toList(), "hasMore", rows.size() > PAGE_SIZE);
+    }
+
     private record Profile(String email, String qqNumber, String name, String avatarUrl) {
         static Profile validated(String email, String qqNumber, String name, String avatarUrl) {
             String loginEmail = email == null || email.isBlank() ? null : Input.email(email);
@@ -201,6 +213,11 @@ class AdminUsersController {
     @GetMapping("/{id}")
     Map<String, Object> detail(@PathVariable long id) {
         return users.detail(id);
+    }
+
+    @GetMapping("/{id}/login-history")
+    Map<String, Object> loginHistory(@PathVariable long id, @RequestParam(defaultValue = "0") int page) {
+        return users.loginHistory(id, page);
     }
 
     @PostMapping

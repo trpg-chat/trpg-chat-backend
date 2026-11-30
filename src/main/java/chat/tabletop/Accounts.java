@@ -141,11 +141,11 @@ class Accounts implements ApplicationRunner {
                 """ + USER_FIELDS, validatedEmail, passwords.encode(Input.password(password)),
                 Input.required(name, 40, "昵称"), validatedQqNumber)
                 .orElseThrow(() -> new ApiException(409, "该 QQ 号已用于登录，请直接登录或填写邮箱注册"));
-        openSession((long) user.get("id"), response);
+        sessionCookie(response, openSession((long) user.get("id")));
         return user;
     }
 
-    record LoginAttempt(Map<String, Object> user, ApiException failure) {
+    record LoginAttempt(Map<String, Object> user, String token, ApiException failure) {
         Map<String, Object> result() {
             if (failure != null) throw failure;
             return user;
@@ -153,7 +153,7 @@ class Accounts implements ApplicationRunner {
     }
 
     @Transactional
-    LoginAttempt login(String identifier, boolean byQq, String password, HttpServletResponse response) {
+    LoginAttempt login(String identifier, boolean byQq, String password, String sourceIp) {
         // A shared QQ number may already be the only login for one legacy account.
         String condition = byQq ? """
                 id = (SELECT COALESCE(MIN(id) FILTER (WHERE email IS NULL),
@@ -166,20 +166,22 @@ class Accounts implements ApplicationRunner {
             validated = Input.password(password);
         } catch (ApiException failure) {
             row.ifPresent(user -> auditAdminSession(user, "ADMIN_LOGIN_FAILED", "密码格式无效"));
-            return new LoginAttempt(null, failure);
+            return new LoginAttempt(null, null, failure);
         }
         String storedHash = row.map(user -> (String) user.get("passwordHash")).orElse(dummyHash);
         boolean matches = passwords.matches(validated, storedHash);
         if (!matches || row.isEmpty() || Boolean.TRUE.equals(row.get().get("banned"))) {
             row.ifPresent(user -> auditAdminSession(user, "ADMIN_LOGIN_FAILED", "凭据无效或账号已停用"));
-            return new LoginAttempt(null, new ApiException(401, "登录账号或密码不正确，或账号已停用"));
+            return new LoginAttempt(null, null, new ApiException(401, "登录账号或密码不正确，或账号已停用"));
         }
         var user = row.get();
         auditAdminSession(user, "ADMIN_LOGIN_SUCCEEDED", "");
-        openSession((long) user.get("id"), response);
+        long userId = (long) user.get("id");
+        String token = openSession(userId);
+        db.update("INSERT INTO user_login_history(user_id,source_ip) VALUES (?,CAST(? AS inet))", userId, sourceIp);
         user.remove("passwordHash");
         user.remove("banned");
-        return new LoginAttempt(user, null);
+        return new LoginAttempt(user, token, null);
     }
 
     private void auditAdminSession(Map<String, Object> user, String action, String reason) {
@@ -199,12 +201,12 @@ class Accounts implements ApplicationRunner {
         }
     }
 
-    private void openSession(long user, HttpServletResponse response) {
+    private String openSession(long user) {
         String token = randomToken();
         db.update("DELETE FROM sessions WHERE user_id=? AND expires_at<=now()", user);
         db.update("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,now()+interval '14 days')",
                 hash(token), user);
-        cookie(response, token, SESSION_LIFETIME);
+        return token;
     }
 
     @Transactional
@@ -227,6 +229,10 @@ class Accounts implements ApplicationRunner {
 
     void clearSessionCookie(HttpServletResponse response) {
         cookie(response, "", Duration.ZERO);
+    }
+
+    void sessionCookie(HttpServletResponse response, String token) {
+        cookie(response, token, SESSION_LIFETIME);
     }
 
     private void cookie(HttpServletResponse response, String value, Duration age) {
@@ -304,11 +310,13 @@ class AuthController {
     private final Accounts accounts;
     private final Database db;
     private final RedisState redis;
+    private final LoginSourceIp loginSourceIp;
 
-    AuthController(Accounts accounts, Database db, RedisState redis) {
+    AuthController(Accounts accounts, Database db, RedisState redis, LoginSourceIp loginSourceIp) {
         this.accounts = accounts;
         this.db = db;
         this.redis = redis;
+        this.loginSourceIp = loginSourceIp;
     }
 
     record Registration(String email, String password, String name, String qqNumber) {}
@@ -336,8 +344,11 @@ class AuthController {
             if (!byQq) accounts.auditLimitedLogin(identifier, "账号登录频率超过限制");
             throw ApiException.rateLimited();
         }
-        // Convert rejected attempts to HTTP errors after their audit transaction commits.
-        return accounts.login(identifier, byQq, body.password(), response).result();
+        // Reply after the session and its login audit commit.
+        var attempt = accounts.login(identifier, byQq, body.password(), loginSourceIp.get(request));
+        var user = attempt.result();
+        accounts.sessionCookie(response, attempt.token());
+        return user;
     }
 
     @PostMapping("/logout")
