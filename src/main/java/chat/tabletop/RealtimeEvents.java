@@ -38,6 +38,11 @@ class RealtimeEvents {
     }
 
     @TransactionalEventListener
+    void mapPing(Tabletop.MapPingSent event) {
+        publish(Map.of("type", "tabletop", "channelId", event.channelId(), "ping", event.ping()));
+    }
+
+    @TransactionalEventListener
     void readChanged(Messages.ReadChanged updated) {
         publish(Map.of("type", "read", "userId", updated.userId()));
     }
