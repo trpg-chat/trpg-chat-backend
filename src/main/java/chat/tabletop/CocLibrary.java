@@ -71,7 +71,7 @@ class CocLibrary {
         return row;
     }
 
-    private String validatedData(InputEntry input) {
+    String validatedData(InputEntry input) {
         var fields = input.kind() == null ? null : FIELDS.get(input.kind());
         if (fields == null) throw ApiException.invalid("请选择物品、武器或法术");
         var data = input.data();

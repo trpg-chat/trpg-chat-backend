@@ -45,6 +45,21 @@ class CocCreationRulesTest {
     }
 
     @Test
+    void keeperCreditExceptionAdjustsTheOccupationRangeButKeepsPointAccounting() {
+        for (int points : new int[]{12, 80}) {
+            var card = accountant(points, 0, 0);
+            card.put("coc_credit_kp_exception", "1");
+            validate(card, Map.of());
+            var standard = new HashMap<>(card);
+            standard.remove("coc_credit_kp_exception");
+            assertThrows(ApiException.class, () -> validate(standard, card));
+        }
+        var over = accountant(100, 0, 0);
+        over.put("coc_credit_kp_exception", "1");
+        assertThrows(ApiException.class, () -> validate(over, Map.of()));
+    }
+
+    @Test
     void legacyOverrideSurvivesOnlyWhileIntAndIndividualInterestAllocationsMatch() {
         var saved = accountant(30, 10, 0);
         saved.put("int", "3");
@@ -79,7 +94,8 @@ class CocCreationRulesTest {
 
     @Test void validatesNewCharacteristicsWithoutInvalidatingUnchangedOlderCards() {
         validate(new HashMap<>(Map.of("age", "15", "edu", "4", "app", "95", "luck_initial", "90")), Map.of());
-        for (var invalid : Map.of("age", "14", "str", "0", "int", "1e2", "dex", "1000", "luck_initial", "100").entrySet()) {
+        validate(new HashMap<>(Map.of("age", "12", "movement_base", "6", "luck_initial", "45")), Map.of());
+        for (var invalid : Map.of("age", "0", "str", "0", "int", "1e2", "dex", "1000", "luck_initial", "100").entrySet()) {
             assertThrows(ApiException.class, () -> validate(new HashMap<>(Map.of(invalid.getKey(), invalid.getValue())), Map.of()));
         }
         var historical = Map.of("edu", "6e1", "age", "120", "int", "40.0", "credit_rating", "3e1");
