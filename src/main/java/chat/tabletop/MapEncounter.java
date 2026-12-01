@@ -23,9 +23,6 @@ final class MapEncounter {
         String label = Input.required(body.path("label").textValue(), 40, "棋子名称");
         String color = color(body.path("color"));
         int size = integer(body.path("sizeCells"), 1, 6, "占格边长");
-        Integer hp = optionalInteger(body.path("hp"), -99999, 99999, "当前生命值");
-        Integer maxHp = optionalInteger(body.path("maxHp"), 1, 99999, "生命上限");
-        if (hp != null && maxHp != null && hp > maxHp) throw ApiException.invalid("当前生命值不能超过生命上限");
         Integer initiative = optionalInteger(body.path("initiative"), -999, 999, "先攻");
         String status = body.path("statusText").textValue();
         if (status == null || status.length() > 80 || status.indexOf(0) >= 0) throw ApiException.invalid("状态最多 80 个字符");
@@ -35,9 +32,9 @@ final class MapEncounter {
         if ((int)current.get("profileVersion") != version) throw new ApiException(409, "棋子资料已更新，请载入最新资料后重试");
         if (initiative == null && current.get("activeRound") != null) leaveOrder(channel, file, id);
         db.update("""
-                UPDATE tabletop_map_tokens SET label=?,color=?,size_cells=?,hp=?,max_hp=?,status_text=?,initiative=?,profile_version=profile_version+1
+                UPDATE tabletop_map_tokens SET label=?,color=?,size_cells=?,status_text=?,initiative=?,profile_version=profile_version+1
                 WHERE channel_id=? AND file_id=? AND id=?
-                """, label, color, size, hp, maxHp, status.strip(), initiative, channel, file, id);
+                """, label, color, size, status.strip(), initiative, channel, file, id);
     }
 
     private static Integer optionalInteger(JsonNode value, int min, int max, String field) {
@@ -94,11 +91,16 @@ final class MapEncounter {
         return new Turn(id.longValue(), integer(round, 1, Integer.MAX_VALUE, "轮次"));
     }
 
+    boolean enabled(long channel, long file) {
+        return (boolean) db.one("SELECT encounter_enabled FROM tabletop_files WHERE channel_id=? AND id=?", channel, file).get("encounterEnabled");
+    }
+
     void leaveOrder(long channel, long file, long id) {
         var order = order(channel, file);
         var current = order.current();
         if (current != null && current.id() == id) {
-            setTurn(channel, file, current, order.ids().size() == 1 ? null : successor(order.ids(), current));
+            var next = order.ids().size() > 1 && enabled(channel, file) ? successor(order.ids(), current) : null;
+            setTurn(channel, file, current, next);
         }
     }
 
