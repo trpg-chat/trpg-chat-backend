@@ -94,14 +94,18 @@ class CocExpansionPacks {
 
     @Transactional(readOnly = true)
     CocLibrary.Entry entry(long actor, long pack, long id) {
-        return library.decode(db.one("""
-                SELECT e.id,e.kind,(CASE WHEN g.official_key IS NOT NULL AND e.kind='SPELL'
+        return library.decode(accessibleEntry(db, actor, pack, id));
+    }
+
+    static Map<String, Object> accessibleEntry(Database db, long actor, long pack, long id) {
+        return db.one("""
+                SELECT e.id,e.kind,g.name AS pack_name,(CASE WHEN g.official_key IS NOT NULL AND e.kind='SPELL'
                     THEN e.data - 'source' ELSE e.data END)::text AS data,e.revision
                 """ + ACCESSIBLE + """
                 JOIN coc_library_group_entries m ON m.group_id=g.id
                 JOIN coc_library_entries e ON e.id=m.entry_id
                 WHERE g.id=? AND e.id=? AND
-                """ + CAN_READ, actor, pack, id, actor));
+                """ + CAN_READ, actor, pack, id, actor);
     }
 
     @Transactional

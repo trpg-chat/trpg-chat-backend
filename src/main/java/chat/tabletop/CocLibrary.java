@@ -174,6 +174,8 @@ class CocLibrary {
             throw new IllegalStateException("Invalid stored CoC library entry", error);
         }
     }
+
+    static Set<String> cardEntryFields(String kind) { return FIELDS.get(kind); }
 }
 
 @RestController
