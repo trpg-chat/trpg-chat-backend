@@ -18,11 +18,18 @@ class CocLibrary {
     record Entry(long id, String kind, ObjectNode data, int revision) {}
 
     private static final String COLUMNS = "id,kind,data::text AS data,revision";
+    private static final String ROLL_PARAMETERS = "roll_parameters";
     private static final Map<String, Set<String>> FIELDS = Map.of(
-            "ITEM", Set.of("name", "condition", "location", "slots"),
+            "ITEM", Set.of("name", "condition", "location", "slots", "notes", "source", ROLL_PARAMETERS),
             "WEAPON", Set.of("name", "type", "skill", "chance", "damage", "range", "impale",
-                    "attacks", "capacity", "initial_ammo", "malfunction", "notes"),
-            "SPELL", Set.of("name", "other_cost", "mp_cost", "san_cost", "casting_time", "effect", "source"));
+                    "attacks", "capacity", "initial_ammo", "malfunction", "notes", "source", ROLL_PARAMETERS),
+            "SPELL", Set.of("name", "other_cost", "mp_cost", "san_cost", "casting_time", "effect", "source", ROLL_PARAMETERS));
+    private static final Set<String> PARAMETER_KEYS = Set.of("slots", "chance", "damage", "range", "impale", "attacks",
+            "capacity", "initial_ammo", "malfunction", "other_cost", "mp_cost", "san_cost", "casting_time");
+    private static final Set<String> MULTIPLE_VALUES = Set.of("damage", "range", "attacks", "capacity", "other_cost",
+            "mp_cost", "san_cost", "casting_time");
+    private static final Set<String> DICE_COSTS = Set.of("other_cost", "mp_cost", "san_cost", "casting_time");
+    private static final Set<String> WIDE_VALUES = Set.of("range", "capacity", "initial_ammo", "casting_time");
     private final Database db;
     private final ObjectMapper json;
 
@@ -71,7 +78,7 @@ class CocLibrary {
         return row;
     }
 
-    private String validatedData(InputEntry input) {
+    String validatedData(InputEntry input) {
         var fields = input.kind() == null ? null : FIELDS.get(input.kind());
         if (fields == null) throw ApiException.invalid("请选择物品、武器或法术");
         var data = input.data();
@@ -81,8 +88,9 @@ class CocLibrary {
             String key = field.getKey();
             if (!fields.contains(key) || !field.getValue().isTextual()) throw ApiException.invalid("资料字段或内容类型无效");
             String text = field.getValue().textValue();
-            int limit = key.equals("notes") || key.equals("effect") ? 4000 : 1000;
+            int limit = key.equals(ROLL_PARAMETERS) ? 3200 : key.equals("notes") || key.equals("effect") ? 4000 : 1000;
             if (text.length() > limit || text.indexOf(0) >= 0) throw ApiException.invalid("资料字段内容无效或超出长度限制");
+            if (key.equals(ROLL_PARAMETERS) && !text.isEmpty()) validateRollParameters(fields, text);
             if (!text.isEmpty()) result.put(key, text);
         }
         result.put("name", Input.required(result.path("name").textValue(), 1000, "资料名称"));
@@ -92,7 +100,73 @@ class CocLibrary {
         return result.toString();
     }
 
-    private Entry decode(Map<String, Object> row) {
+    private void validateRollParameters(Set<String> allowedFields, String text) {
+        try {
+            JsonNode payload = json.readTree(text);
+            var parameters = payload.path("fields");
+            if (!payload.isObject() || !payload.path("version").isIntegralNumber() || payload.path("version").asInt() != 1
+                    || !parameters.isObject() || parameters.isEmpty())
+                throw ApiException.invalid("检定参数格式无效");
+            for (var field : parameters.properties()) {
+                String key = field.getKey();
+                if (!allowedFields.contains(key) || !PARAMETER_KEYS.contains(key)
+                        || !field.getValue().isArray() || field.getValue().isEmpty()
+                        || field.getValue().size() > (MULTIPLE_VALUES.contains(key) ? 4 : 1))
+                    throw ApiException.invalid("检定参数字段无效");
+                for (JsonNode value : field.getValue()) {
+                    if (!value.isObject() || !validParameterValue(key, value))
+                        throw ApiException.invalid("检定参数数值无效");
+                }
+            }
+        } catch (JsonProcessingException error) {
+            throw ApiException.invalid("检定参数格式无效");
+        }
+    }
+
+    private static boolean validParameterValue(String field, JsonNode value) {
+        if (value.has("unit") && (!value.path("unit").isTextual() || value.path("unit").asText().length() > 20))
+            return false;
+        return switch (value.path("mode").asText()) {
+            case "fixed" -> switch (field) {
+                case "damage" -> integerBetween(value.path("value"), -999, 999);
+                case "impale" -> integerBetween(value.path("value"), 0, 1);
+                case "malfunction" -> integerBetween(value.path("value"), 1, 100);
+                default -> integerBetween(value.path("value"), 0, WIDE_VALUES.contains(field) ? 99999 : 999);
+            };
+            case "attribute" -> ("chance".equals(field) || "range".equals(field) || DICE_COSTS.contains(field))
+                    && validAttributeTerms(value.path("terms"));
+            case "skill" -> "chance".equals(field) && value.path("skill").isTextual()
+                    && value.path("skill").asText().matches("[a-z_][^\\x00-\\x1f\\x7f]{0,159}");
+            case "dice" -> {
+                boolean damage = "damage".equals(field);
+                if (!damage && !DICE_COSTS.contains(field)) yield false;
+                var dice = value.path("dice");
+                var db = value.path("db");
+                if (!dice.isArray() || dice.size() > 4 || !integerBetween(value.path("modifier"), damage ? -999 : 0,
+                        WIDE_VALUES.contains(field) ? 99999 : 999)
+                        || (!db.isMissingNode() && (!damage || !db.isNumber() || (db.asDouble() != 0.5 && db.asDouble() != 1)))) yield false;
+                boolean ok = !dice.isEmpty() || db.isNumber();
+                for (JsonNode die : dice) ok &= integerBetween(die.path("count"), 1, 100) && integerBetween(die.path("sides"), 2, 1000);
+                yield ok;
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean validAttributeTerms(JsonNode terms) {
+        if (!terms.isArray() || terms.isEmpty() || terms.size() > 4) return false;
+        for (JsonNode term : terms) {
+            if (!Set.of("str", "con", "siz", "dex", "app", "int", "pow", "edu").contains(term.path("attribute").asText())
+                    || !integerBetween(term.path("factor"), 1, 99) || !integerBetween(term.path("divisor"), 1, 99)) return false;
+        }
+        return true;
+    }
+
+    private static boolean integerBetween(JsonNode value, int min, int max) {
+        return value.isIntegralNumber() && value.canConvertToInt() && value.intValue() >= min && value.intValue() <= max;
+    }
+
+    Entry decode(Map<String, Object> row) {
         try {
             return new Entry((long) row.get("id"), (String) row.get("kind"),
                     json.readValue((String) row.get("data"), ObjectNode.class), (int) row.get("revision"));
@@ -100,6 +174,8 @@ class CocLibrary {
             throw new IllegalStateException("Invalid stored CoC library entry", error);
         }
     }
+
+    static Set<String> cardEntryFields(String kind) { return FIELDS.get(kind); }
 }
 
 @RestController

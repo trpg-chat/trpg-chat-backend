@@ -56,7 +56,7 @@ class PersonalCharacters {
             throw ApiException.invalid("请选择 COC7 或 DND2024 人物卡");
         }
         rejectValues(input.values());
-        String data = encodeSheet(input, null);
+        String data = encodeSheet(owner, input, null);
         return decode(db.one("""
                 INSERT INTO character_sheets(owner_id,name,system_key,sheet_data,rule_name,fields,field_values)
                 VALUES (?,?,?,?::jsonb,'','[]'::jsonb,'[]'::jsonb) RETURNING
@@ -76,7 +76,7 @@ class PersonalCharacters {
         if ("CUSTOM".equals(system)) throw ApiException.invalid("历史自定义人物卡仅供查看");
         rejectValues(input.values());
         if (input.data() == null) throw ApiException.invalid("请提供人物卡内容");
-        String data = encodeSheet(input, (String) existing.get("data"));
+        String data = encodeSheet(owner, input, (String) existing.get("data"));
         int changed = db.update("""
                 UPDATE character_sheets SET name=?,sheet_data=?::jsonb,revision=revision+1
                 WHERE owner_id=? AND id=? AND revision=?
@@ -189,14 +189,16 @@ class PersonalCharacters {
         }
     }
 
-    private String encodeSheet(SheetInput input, String previousJson) {
+    private String encodeSheet(long owner, SheetInput input, String previousJson) {
         String system = input.system();
         var data = validateData(input.data(), "COC7".equals(system));
         CampaignPlaySessions.runtimeKeys(system).forEach(data::remove);
         if ("COC7".equals(system)) {
+            var previousSheet = previousJson == null ? null : sheetData(previousJson, system);
+            CocCardPackUsage.validate(db, json, owner, data, previousSheet);
             if (Boolean.TRUE.equals(input.standardCreation())) {
                 var previous = new LinkedHashMap<String, String>();
-                if (previousJson != null) sheetData(previousJson, system).properties().forEach(field ->
+                if (previousSheet != null) previousSheet.properties().forEach(field ->
                         previous.put(field.getKey(), field.getValue().asText()));
                 CocCreationRules.validate(data, previous, previousJson == null);
             } else CocCustomSkills.validate(data);

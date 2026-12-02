@@ -90,7 +90,7 @@ final class CocCreationRules {
 
     static void validate(Map<String, String> data, Map<String, String> previous, boolean creating) {
         for (String key : CHARACTERISTICS) validateNumber(data, previous, key, 1, 999);
-        validateNumber(data, previous, "age", 15, 9_007_199_254_740_991L);
+        validateNumber(data, previous, "age", 1, 9_007_199_254_740_991L);
         validateNumber(data, previous, "luck_initial", 0, 99);
         validateNumber(data, previous, "movement_base", 0, Integer.MAX_VALUE);
         var ledger = Ledger.of(data);
@@ -118,7 +118,9 @@ final class CocCreationRules {
             throw ApiException.invalid("请选择可用的职业模板或输入自定义职业");
         var credit = credit(ledger, false);
         var oldCredit = credit(prior, true);
-        boolean sameCredit = !previous.isEmpty() && preset.equals(oldPreset) && (oldCredit.equals(credit)
+        boolean creditException = "1".equals(data.get("coc_credit_kp_exception"));
+        boolean sameCredit = !previous.isEmpty() && preset.equals(oldPreset)
+                && creditException == "1".equals(previous.get("coc_credit_kp_exception")) && (oldCredit.equals(credit)
                 || credit.total() == oldCredit.total() && ledger.parts.path(CREDIT).equals(prior.parts.path(CREDIT))
                 && ledger.bases.path(CREDIT).equals(prior.bases.path(CREDIT)) && ledger.interests.path(CREDIT).equals(prior.interests.path(CREDIT)));
         CocOccupationRules.validate(data, previous, preset, oldPreset, ledger.jobs(sameCredit ? oldCredit.job() : credit.job()), prior.jobs(oldCredit.job()),
@@ -128,9 +130,9 @@ final class CocCreationRules {
             throw ApiException.invalid("标准车卡的信用评级用职业点和兴趣点填写");
         if (credit.total() != credit.job() + credit.personal() + credit.base() + credit.growth())
             throw ApiException.invalid("信用评级全值与分配点数不符");
-        if (occupation != null && credit.job() < occupation.minimumCredit())
-            throw ApiException.invalid("信用评级至少需要 " + occupation.minimumCredit() + " 个职业点，达到职业下限后可用兴趣点提高");
-        int max = occupation == null ? 99 : occupation.maximumCredit();
+        if (!creditException && occupation != null && credit.job() < occupation.minimumCredit())
+            throw ApiException.invalid("信用评级通常至少需要 " + occupation.minimumCredit() + " 个职业点");
+        int max = creditException || occupation == null ? 99 : occupation.maximumCredit();
         if (credit.total() > max) throw ApiException.invalid("信用评级最高为 " + max + "%");
     }
 
@@ -144,7 +146,7 @@ final class CocCreationRules {
         } catch (NumberFormatException invalid) {
             // The range error covers non-integers and overflow.
         }
-        if (key.equals("age")) throw ApiException.invalid("年龄须为 15 岁以上的有效整数");
+        if (key.equals("age")) throw ApiException.invalid("年龄须为大于 0 的有效整数");
         throw ApiException.invalid("请为「" + key + "」填写 " + minimum + " 至 " + maximum + " 之间的整数");
     }
 
