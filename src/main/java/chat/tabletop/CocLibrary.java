@@ -19,9 +19,9 @@ class CocLibrary {
 
     private static final String COLUMNS = "id,kind,data::text AS data,revision";
     private static final Map<String, Set<String>> FIELDS = Map.of(
-            "ITEM", Set.of("name", "condition", "location", "slots"),
+            "ITEM", Set.of("name", "condition", "location", "slots", "notes", "source"),
             "WEAPON", Set.of("name", "type", "skill", "chance", "damage", "range", "impale",
-                    "attacks", "capacity", "initial_ammo", "malfunction", "notes"),
+                    "attacks", "capacity", "initial_ammo", "malfunction", "notes", "source"),
             "SPELL", Set.of("name", "other_cost", "mp_cost", "san_cost", "casting_time", "effect", "source"));
     private final Database db;
     private final ObjectMapper json;

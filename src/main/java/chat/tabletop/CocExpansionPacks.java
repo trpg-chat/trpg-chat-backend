@@ -13,11 +13,11 @@ import org.springframework.web.bind.annotation.*;
 @Service
 class CocExpansionPacks {
     private static final String ACCESSIBLE = """
-            FROM coc_library_groups g JOIN users u ON u.id=g.owner_id
+            FROM coc_library_groups g LEFT JOIN users u ON u.id=g.owner_id
             LEFT JOIN coc_library_group_access a ON a.group_id=g.id AND a.user_id=?
             """;
     private static final String CAN_READ = """
-            (g.owner_id=? OR (NOT u.banned AND (g.is_public OR a.direct_access OR a.link_token=g.share_token)))
+            (g.owner_id=? OR g.official_key IS NOT NULL OR (NOT u.banned AND (g.is_public OR a.direct_access OR a.link_token=g.share_token)))
             """;
     private final Database db;
     private final CocLibrary library;
@@ -30,7 +30,9 @@ class CocExpansionPacks {
     }
 
     record Pack(long id, int revision, String name, String description, String owner, boolean own,
-                boolean publicPack, boolean shared, List<CocLibrary.Entry> entries) {}
+                boolean publicPack, boolean shared, boolean official, int entryCount, List<String> kinds, List<CocLibrary.Entry> entries) {}
+    record CatalogEntry(long id, long packId, String name, String alias, String kind) {}
+    record CatalogPage(List<CatalogEntry> entries, boolean more) {}
     record Recipient(long id, String name) {}
     record Sharing(boolean publicPack, UUID token, List<Recipient> recipients) {}
     record Visibility(boolean publicPack) {}
@@ -41,19 +43,45 @@ class CocExpansionPacks {
     @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     List<Pack> list(long actor) {
         var packs = db.rows("""
-                SELECT g.id,g.revision,g.name,g.description,u.name AS owner,g.owner_id,g.is_public,
-                    COALESCE(a.direct_access OR a.link_token=g.share_token,false) AS shared
-                """ + ACCESSIBLE + " WHERE " + CAN_READ + " ORDER BY g.owner_id=? DESC,g.name,g.id", actor, actor, actor);
+                SELECT g.id,g.revision,g.name,g.description,COALESCE(u.name,'服务器') AS owner,g.owner_id,g.is_public,
+                    g.official_key IS NOT NULL AS official, COALESCE(a.direct_access OR a.link_token=g.share_token,false) AS shared,
+                    (SELECT count(*)::int FROM coc_library_group_entries m WHERE m.group_id=g.id) AS entry_count,
+                    (SELECT string_agg(DISTINCT e.kind,',') FROM coc_library_group_entries m
+                      JOIN coc_library_entries e ON e.id=m.entry_id WHERE m.group_id=g.id) AS kinds
+                """ + ACCESSIBLE + " WHERE " + CAN_READ + " ORDER BY (g.official_key IS NOT NULL) DESC,(g.owner_id=?) DESC NULLS LAST,g.name,g.id",
+                actor, actor, actor);
         var entries = new HashMap<Long, List<CocLibrary.Entry>>();
         for (var row : db.rows("""
                 SELECT m.group_id,e.id,e.kind,e.data::text AS data,e.revision
                 """ + ACCESSIBLE + """
                 JOIN coc_library_group_entries m ON m.group_id=g.id
                 JOIN coc_library_entries e ON e.id=m.entry_id
-                WHERE
+                WHERE g.official_key IS NULL AND
                 """ + CAN_READ + " ORDER BY m.group_id,m.position", actor, actor))
             entries.computeIfAbsent((long) row.get("groupId"), ignored -> new ArrayList<>()).add(library.decode(row));
         return packs.stream().map(row -> pack(row, actor, entries)).toList();
+    }
+
+    @Transactional(readOnly = true)
+    CatalogPage searchOfficial(Long pack, String kind, String query, int page) {
+        if (kind != null && !List.of("ITEM", "WEAPON", "SPELL").contains(kind))
+            throw ApiException.invalid("请选择有效资料类型");
+        if (page < 0 || page > 1000 || query.length() > 100 || query.indexOf(0) >= 0)
+            throw ApiException.invalid("查询参数超出允许范围");
+        String search = java.text.Normalizer.normalize(query.strip(), java.text.Normalizer.Form.NFKC);
+        int size = 30;
+        var rows = db.rows("""
+                SELECT e.id,g.id AS pack_id,e.data->>'name' AS name,e.data->>'alias' AS alias,e.kind
+                FROM coc_library_groups g JOIN coc_library_group_entries m ON m.group_id=g.id
+                JOIN coc_library_entries e ON e.id=m.entry_id
+                WHERE g.official_key IS NOT NULL AND (?::bigint IS NULL OR g.id=?)
+                    AND (?::text IS NULL OR e.kind=?)
+                    AND strpos(lower(concat_ws(' ',e.data->>'name',e.data->>'alias')),lower(?))>0
+                ORDER BY g.id,m.position,e.id LIMIT ? OFFSET ?
+                """, pack, pack, kind, kind, search, size + 1, size * page);
+        return new CatalogPage(rows.stream().limit(size).map(row -> new CatalogEntry((long) row.get("id"),
+                (long) row.get("packId"), (String) row.get("name"), (String) row.get("alias"), (String) row.get("kind"))).toList(),
+                rows.size() > size);
     }
 
     @Transactional(readOnly = true)
@@ -167,9 +195,11 @@ class CocExpansionPacks {
 
     private static Pack pack(Map<String, Object> row, long actor, Map<Long, List<CocLibrary.Entry>> entries) {
         long id = (long) row.get("id");
+        String kinds = (String) row.get("kinds");
         return new Pack(id, (int) row.get("revision"), (String) row.get("name"), (String) row.get("description"),
-                (String) row.get("owner"), (long) row.get("ownerId") == actor, (boolean) row.get("isPublic"),
-                (boolean) row.get("shared"), entries.getOrDefault(id, List.of()));
+                (String) row.get("owner"), Long.valueOf(actor).equals(row.get("ownerId")), (boolean) row.get("isPublic"),
+                (boolean) row.get("shared"), (boolean) row.get("official"), (int) row.get("entryCount"),
+                kinds == null ? List.of() : List.of(kinds.split(",")), entries.getOrDefault(id, List.of()));
     }
 }
 
@@ -186,6 +216,13 @@ class CocExpansionPacksController {
 
     @GetMapping
     List<CocExpansionPacks.Pack> list(Accounts.Identity actor) { return packs.list(actor.id()); }
+
+    @GetMapping("/official-entries")
+    CocExpansionPacks.CatalogPage searchOfficial(Accounts.Identity actor, @RequestParam(required = false) Long pack,
+                                                @RequestParam(required = false) String kind,
+                                                @RequestParam(defaultValue = "") String q, @RequestParam(defaultValue = "0") int page) {
+        return packs.searchOfficial(pack, kind, q, page);
+    }
 
     @GetMapping("/{id}/entries/{entry}")
     CocLibrary.Entry entry(Accounts.Identity actor, @PathVariable long id, @PathVariable long entry) {
