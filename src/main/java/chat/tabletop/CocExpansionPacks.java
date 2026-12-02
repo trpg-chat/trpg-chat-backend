@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -32,7 +33,7 @@ class CocExpansionPacks {
     record Pack(long id, int revision, String name, String description, String owner, boolean own,
                 boolean publicPack, boolean shared, boolean official, int entryCount, List<String> kinds, List<CocLibrary.Entry> entries) {}
     record CatalogEntry(long id, long packId, String name, String alias, String kind) {}
-    record CatalogPage(List<CatalogEntry> entries, boolean more) {}
+    record CatalogPage(List<CatalogEntry> entries, boolean more, int page, int totalPages) {}
     record Recipient(long id, String name) {}
     record Sharing(boolean publicPack, UUID token, List<Recipient> recipients) {}
     record Visibility(boolean publicPack) {}
@@ -40,7 +41,7 @@ class CocExpansionPacks {
     record Claim(UUID token) {}
     record Claimed(long id) {}
 
-    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     List<Pack> list(long actor) {
         var packs = db.rows("""
                 SELECT g.id,g.revision,g.name,g.description,COALESCE(u.name,'服务器') AS owner,g.owner_id,g.is_public,
@@ -62,32 +63,40 @@ class CocExpansionPacks {
         return packs.stream().map(row -> pack(row, actor, entries)).toList();
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     CatalogPage searchOfficial(Long pack, String kind, String query, int page) {
         if (kind != null && !List.of("ITEM", "WEAPON", "SPELL").contains(kind))
             throw ApiException.invalid("请选择有效资料类型");
-        if (page < 0 || page > 1000 || query.length() > 100 || query.indexOf(0) >= 0)
+        if (page < 0 || query.length() > 100 || query.indexOf(0) >= 0)
             throw ApiException.invalid("查询参数超出允许范围");
         String search = java.text.Normalizer.normalize(query.strip(), java.text.Normalizer.Form.NFKC);
         int size = 30;
-        var rows = db.rows("""
-                SELECT e.id,g.id AS pack_id,e.data->>'name' AS name,e.data->>'alias' AS alias,e.kind
+        String matchingEntries = """
                 FROM coc_library_groups g JOIN coc_library_group_entries m ON m.group_id=g.id
                 JOIN coc_library_entries e ON e.id=m.entry_id
                 WHERE g.official_key IS NOT NULL AND (?::bigint IS NULL OR g.id=?)
                     AND (?::text IS NULL OR e.kind=?)
                     AND strpos(lower(concat_ws(' ',e.data->>'name',e.data->>'alias')),lower(?))>0
+                """;
+        long count = (long) db.one("SELECT count(*) AS total " + matchingEntries, pack, pack, kind, kind, search).get("total");
+        int totalPages = Math.toIntExact(Math.ceilDiv(count, size));
+        if (totalPages == 0) return new CatalogPage(List.of(), false, 0, 0);
+        int currentPage = Math.min(page, totalPages - 1);
+        var rows = db.rows("""
+                SELECT e.id,g.id AS pack_id,e.data->>'name' AS name,e.data->>'alias' AS alias,e.kind
+                """ + matchingEntries + """
                 ORDER BY g.id,m.position,e.id LIMIT ? OFFSET ?
-                """, pack, pack, kind, kind, search, size + 1, size * page);
-        return new CatalogPage(rows.stream().limit(size).map(row -> new CatalogEntry((long) row.get("id"),
+                """, pack, pack, kind, kind, search, size, (long) size * currentPage);
+        return new CatalogPage(rows.stream().map(row -> new CatalogEntry((long) row.get("id"),
                 (long) row.get("packId"), (String) row.get("name"), (String) row.get("alias"), (String) row.get("kind"))).toList(),
-                rows.size() > size);
+                currentPage + 1 < totalPages, currentPage, totalPages);
     }
 
     @Transactional(readOnly = true)
     CocLibrary.Entry entry(long actor, long pack, long id) {
         return library.decode(db.one("""
-                SELECT e.id,e.kind,e.data::text AS data,e.revision
+                SELECT e.id,e.kind,(CASE WHEN g.official_key IS NOT NULL AND e.kind='SPELL'
+                    THEN e.data - 'source' ELSE e.data END)::text AS data,e.revision
                 """ + ACCESSIBLE + """
                 JOIN coc_library_group_entries m ON m.group_id=g.id
                 JOIN coc_library_entries e ON e.id=m.entry_id
