@@ -92,7 +92,7 @@ class CocLibrary {
         return result.toString();
     }
 
-    private Entry decode(Map<String, Object> row) {
+    Entry decode(Map<String, Object> row) {
         try {
             return new Entry((long) row.get("id"), (String) row.get("kind"),
                     json.readValue((String) row.get("data"), ObjectNode.class), (int) row.get("revision"));

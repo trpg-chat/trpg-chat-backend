@@ -111,8 +111,8 @@ class CampaignCocSpells {
             throw ApiException.invalid("请选择有效的单条资料或包含 1 至 " + CocLibraryGroups.MAX_ENTRIES + " 条资料的组");
         var validated = new ArrayList<ShareEntry>();
         for (var item : items) {
-            if (item == null || !("SPELL".equals(item.kind()) || "WEAPON".equals(item.kind())))
-                throw ApiException.invalid("仅可分享法术和武器");
+            if (item == null || !("SPELL".equals(item.kind()) || "WEAPON".equals(item.kind()) || "ITEM".equals(item.kind())))
+                throw ApiException.invalid("请选择有效的法术、武器或物品");
             try {
                 validated.add(new ShareEntry(item.kind(), json.readTree(library.validatedData(new CocLibrary.InputEntry(item.kind(), item.data(), null)))));
             } catch (JsonProcessingException error) {

@@ -68,7 +68,7 @@ class CocLibraryTransfer {
 
         for (var entry : content.entries()) {
             if (entry == null || entry.id() == null || entry.id().isBlank() || entry.id().length() > 100 || !ids.add(entry.id())
-                    || !("SPELL".equals(entry.kind()) || "WEAPON".equals(entry.kind())))
+                    || !("SPELL".equals(entry.kind()) || "WEAPON".equals(entry.kind()) || "ITEM".equals(entry.kind())))
                 throw ApiException.invalid("资料包条目的标识或类型无效");
             var payload = new CocLibrary.InputEntry(entry.kind(), entry.data(), null);
             JsonNode data = verifiedData(payload);

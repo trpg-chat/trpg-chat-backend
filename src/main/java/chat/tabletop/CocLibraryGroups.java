@@ -10,7 +10,7 @@ import org.springframework.web.bind.annotation.*;
 
 @Service
 class CocLibraryGroups {
-    static final int MAX_ENTRIES = 40;
+    static final int MAX_ENTRIES = 300;
     private final Database db;
 
     CocLibraryGroups(Database db) { this.db = db; }
@@ -36,7 +36,7 @@ class CocLibraryGroups {
         var entries = input.entryIds();
         if (entries == null || entries.size() > MAX_ENTRIES || new HashSet<>(entries).size() != entries.size()
                 || entries.stream().anyMatch(entry -> entry == null || entry <= 0))
-            throw ApiException.invalid("每组最多包含 " + MAX_ENTRIES + " 条不同的法术或武器");
+            throw ApiException.invalid("每个扩展包最多包含 " + MAX_ENTRIES + " 条不同的资料");
         int revision;
         if (id == null) {
             var group = db.one("""
@@ -50,9 +50,9 @@ class CocLibraryGroups {
         }
         for (long entry : entries) {
             if (db.find("""
-                    SELECT id FROM coc_library_entries WHERE owner_id=? AND id=? AND kind IN ('SPELL','WEAPON') FOR KEY SHARE
+                    SELECT id FROM coc_library_entries WHERE owner_id=? AND id=? FOR KEY SHARE
                     """, owner, entry).isEmpty())
-                throw ApiException.invalid("组内有已删除或不可用的资料，请刷新后重新选择");
+                throw ApiException.invalid("扩展包内有已删除或不可用的资料，请刷新后重新选择");
         }
         db.update("DELETE FROM coc_library_group_entries WHERE group_id=?", id);
         for (int index = 0; index < entries.size(); index++)
@@ -66,17 +66,17 @@ class CocLibraryGroups {
         db.update("DELETE FROM coc_library_groups WHERE id=?", id);
     }
 
-    private int lock(long owner, long id, Integer expected) {
+    int lock(long owner, long id, Integer expected) {
         int revision = (int) db.one("SELECT revision FROM coc_library_groups WHERE id=? AND owner_id=? FOR UPDATE", id, owner).get("revision");
-        if (expected == null || expected != revision) throw new ApiException(409, "资料组已更新，请刷新后重试");
+        if (expected == null || expected != revision) throw new ApiException(409, "扩展包已更新，请刷新后重试");
         return revision;
     }
 
-    static String groupName(String name) { return Input.required(name, 100, "资料组名称"); }
+    static String groupName(String name) { return Input.required(name, 100, "扩展包名称"); }
 
     static String groupDescription(String description) {
         String text = description == null ? "" : description.strip();
-        if (text.length() > 500 || text.indexOf(0) >= 0) throw ApiException.invalid("资料组说明最多 500 个字符");
+        if (text.length() > 500 || text.indexOf(0) >= 0) throw ApiException.invalid("扩展包说明最多 500 个字符");
         return text;
     }
 
