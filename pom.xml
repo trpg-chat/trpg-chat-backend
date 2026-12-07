@@ -8,6 +8,12 @@
   <groupId>chat.tabletop</groupId>
   <artifactId>trpg-chat</artifactId>
   <version>0.3.0</version>
+  <licenses>
+    <license>
+      <name>PolyForm Noncommercial License 1.0.0</name>
+      <url>https://polyformproject.org/licenses/noncommercial/1.0.0</url>
+    </license>
+  </licenses>
   <properties>
     <java.version>21</java.version>
   </properties>

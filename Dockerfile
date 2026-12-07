@@ -10,6 +10,7 @@ FROM java-base AS runtime
 WORKDIR /app
 RUN groupadd -r chat && useradd -r -g chat chat
 COPY --from=build /build/target/trpg-chat.jar app.jar
+COPY LICENSE* /app/licenses/
 USER chat
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
